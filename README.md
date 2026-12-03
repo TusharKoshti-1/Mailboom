@@ -271,6 +271,18 @@ SES has no mailbox to read, so its emails stay "Accepted (unconfirmed)". **Setti
 URL to give to AWS (SNS subscription). Once connected, each email becomes *Delivered (confirmed)*, *Bounced* (with
 reason) or *Marked as spam*, and SES bounces feed the 3-in-a-row auto-pause.
 
+## v7 additions
+- **Fair random sender rotation.** With a Sender Group, each email goes out from a *random* account, but always one of the accounts that has sent the fewest so far — so every account ends with the same number (at most 1 apart if the total doesn't divide evenly). Survives pause / edit / restart.
+- **Edit a sender account** inside a group (display name, From address, host, login; blank password keeps the old one; SMTP is only re-tested when a connection detail changes).
+- **Sort every group list** (A→Z default, Z→A, newest, oldest). The Compose dropdowns are alphabetical.
+- **Link subject & body by number.** Give a subject and a body the same *Link #*; in Compose tick *Link subject & body by number* and each recipient gets one matching pair (pairs are used equally often).
+- **Duplicate** a Subject or Body group (copies every item and Link #), then edit the copy.
+- **Campaign name** field in Compose (blank = subject).
+- **Edit a stopped or paused campaign** (name, sender group, subject, body, link, delays, unsubscribe) and **Continue** it; finished emails are untouched.
+- **Completion email** with the Excel report attached when a campaign ends (Settings → switch; goes to the alert address).
+- **Full report page** (all recipients, paged, searchable, filters) — *View all recipients* on the campaign page.
+- **Send single email** button in Compose: sends one email immediately without creating a campaign.
+
 ---
 
 ## License

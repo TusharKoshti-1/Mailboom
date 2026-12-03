@@ -43,7 +43,7 @@ const DELIVERY = {
 // One row per recipient with its evidence and computed delivery state.
 const RECIPIENT_SQL = `
   SELECT cr.id, cr.idx, cr.email, cr.status, cr.from_addr, cr.subject, cr.error, cr.sent_at, cr.smtp_response,
-         cr.bounce_type, cr.bounce_source, cr.bounce_code, cr.bounce_reason, cr.bounce_detail, cr.bounced_at, cr.delivered_at, cr.complained_at,
+         cr.link_no, cr.bounce_type, cr.bounce_source, cr.bounce_code, cr.bounce_reason, cr.bounce_detail, cr.bounced_at, cr.delivered_at, cr.complained_at,
          EXISTS (SELECT 1 FROM unsubscribes un WHERE un.user_id = cmp.user_id AND un.email = lower(cr.email)) AS unsubscribed,
          COALESCE(se.open_count, 0)::int AS open_count, se.first_opened_at, se.last_opened_at,
          ms.last_scan_at, ms.last_error AS monitor_error,
@@ -102,6 +102,21 @@ async function listRecipients(campaignId, filter, limit) {
     `SELECT * FROM (${RECIPIENT_SQL}) t ${where} ORDER BY (status='pending') ASC, sent_at DESC NULLS LAST, id DESC LIMIT ${Math.min(Math.max(parseInt(limit, 10) || 100, 1), 1000)}`,
     [campaignId, SETTLE_MINUTES]);
   return r.rows;
+}
+
+// Paged + searchable list for the full-report page. sort: 'latest' (newest send first) | 'oldest' (send order).
+async function pageRecipients(campaignId, { filter = "all", search = "", page = 1, limit = 100, sort = "latest" } = {}) {
+  const lim = Math.min(Math.max(parseInt(limit, 10) || 100, 1), 500);
+  const pg = Math.max(parseInt(page, 10) || 1, 1);
+  const conds = [];
+  if (FILTERS[filter]) conds.push(FILTERS[filter]);
+  const params = [campaignId, SETTLE_MINUTES];
+  if (search && String(search).trim()) { params.push(`%${String(search).trim().toLowerCase()}%`); conds.push(`lower(email) LIKE $3`); }
+  const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+  const order = sort === "oldest" ? "idx ASC, id ASC" : "(status='pending') ASC, sent_at DESC NULLS LAST, id DESC";
+  const total = await pool.query(`SELECT COUNT(*)::int AS n FROM (${RECIPIENT_SQL}) t ${where}`, params);
+  const rows = await pool.query(`SELECT * FROM (${RECIPIENT_SQL}) t ${where} ORDER BY ${order} LIMIT ${lim} OFFSET ${(pg - 1) * lim}`, params);
+  return { rows: rows.rows, total: total.rows[0].n, page: pg, limit: lim };
 }
 
 // Per-sender mailbox monitoring status, shown on the campaign page and in the report.
@@ -200,12 +215,12 @@ async function buildReport(campaign) {
 
   // ── All recipients ──
   const head = ["#", "Email", "Domain", "Delivery status", "Sent from", "Subject", "Sent at", "Opened", "Times opened", "First opened", "Last opened",
-    "Bounce type", "Bounce reason", "Bounce code", "Bounce detail (server message)", "Bounced at", "Error", "Unsubscribed"];
+    "Bounce type", "Bounce reason", "Bounce code", "Bounce detail (server message)", "Bounced at", "Error", "Unsubscribed", "Link #"];
   const line = (r, i) => [i + 1, r.email, domainOf(r.email), DELIVERY[r.delivery].label, r.from_addr || "", r.subject || "", fmt(r.sent_at),
     r.open_count > 0 ? "Yes" : "No", r.open_count, fmt(r.first_opened_at), fmt(r.last_opened_at),
-    r.bounce_type || "", r.bounce_reason || "", r.bounce_code || "", r.bounce_detail || "", fmt(r.bounced_at), r.bounce_type ? "" : (r.error || ""), r.unsubscribed ? "Yes" : ""];
+    r.bounce_type || "", r.bounce_reason || "", r.bounce_code || "", r.bounce_detail || "", fmt(r.bounced_at), r.bounce_type ? "" : (r.error || ""), r.unsubscribed ? "Yes" : "", r.link_no == null ? "" : r.link_no];
   const widths = [{ wch: 5 }, { wch: 34 }, { wch: 22 }, { wch: 38 }, { wch: 28 }, { wch: 34 }, { wch: 19 }, { wch: 8 }, { wch: 8 }, { wch: 19 }, { wch: 19 },
-    { wch: 10 }, { wch: 34 }, { wch: 10 }, { wch: 60 }, { wch: 19 }, { wch: 50 }, { wch: 13 }];
+    { wch: 10 }, { wch: 34 }, { wch: 10 }, { wch: 60 }, { wch: 19 }, { wch: 50 }, { wch: 13 }, { wch: 8 }];
   const wsAll = XLSX.utils.aoa_to_sheet([head, ...rows.map(line)]); wsAll["!cols"] = widths;
 
   const bad = rows.filter(r => ["bounced", "rejected", "failed"].includes(r.delivery));
@@ -265,4 +280,4 @@ async function buildReport(campaign) {
   return { buffer: XLSX.write(wb, { type: "buffer", bookType: "xlsx" }), filename: `report-${safe}-${new Date().toISOString().slice(0, 10)}.xlsx` };
 }
 
-module.exports = { DELIVERY, FILTERS, getStats, listRecipients, getMonitoring, buildReport, SETTLE_MINUTES };
+module.exports = { DELIVERY, FILTERS, getStats, listRecipients, pageRecipients, getMonitoring, buildReport, SETTLE_MINUTES };

@@ -26,6 +26,7 @@ async function getUserSettings(userId) {
     bounce_threshold: Math.min(50, Math.max(2, parseInt(row.bounce_threshold, 10) || DEFAULT_SETTINGS.bounce_threshold)),
     bounce_mode: ["domain", "sender", "both"].includes(row.bounce_mode) ? row.bounce_mode : DEFAULT_SETTINGS.bounce_mode,
     alert_enabled: row.alert_enabled === null || row.alert_enabled === undefined ? DEFAULT_SETTINGS.alert_enabled : row.alert_enabled,
+    completion_enabled: row.completion_enabled === null || row.completion_enabled === undefined ? DEFAULT_SETTINGS.completion_enabled : row.completion_enabled,
     alert_to: row.alert_to || "",
     alert_subject: pick("alert_subject"),
     alert_body: pick("alert_body"),
@@ -228,4 +229,4 @@ async function sendTestAlert(userId, baseUrl, overrideSettings) {
   return to;
 }
 
-module.exports = { getUserSettings, evaluateAfterBounce, findRun, sendTestAlert };
+module.exports = { getUserSettings, evaluateAfterBounce, findRun, sendTestAlert, resolveAlertSmtp, transportFor };

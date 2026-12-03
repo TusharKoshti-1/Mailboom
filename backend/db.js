@@ -302,6 +302,15 @@ async function initDB() {
     ALTER TABLE campaign_recipients ADD COLUMN IF NOT EXISTS delivered_at  TIMESTAMP;
     ALTER TABLE campaign_recipients ADD COLUMN IF NOT EXISTS complained_at TIMESTAMP;
 
+    -- ── v7: linked subject/body, completion e-mail, per-recipient link number ──
+    ALTER TABLE subject_items ADD COLUMN IF NOT EXISTS link_no INTEGER;
+    ALTER TABLE body_items    ADD COLUMN IF NOT EXISTS link_no INTEGER;
+    ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS link_mode BOOLEAN DEFAULT FALSE;
+    ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS completion_notice_sent_at TIMESTAMP;
+    ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS completion_notice_error TEXT;
+    ALTER TABLE campaign_recipients ADD COLUMN IF NOT EXISTS link_no INTEGER;
+    ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS completion_enabled BOOLEAN DEFAULT TRUE;
+
     -- Bounce-mailbox scanner state: one row per sender mailbox we read over IMAP.
     CREATE TABLE IF NOT EXISTS mailbox_scan_state (
       id            SERIAL PRIMARY KEY,

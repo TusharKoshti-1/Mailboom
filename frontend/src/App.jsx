@@ -203,6 +203,38 @@ function AuthPage({ onLogin }) {
 }
 
 // ─── SENDER GROUPS PAGE ───────────────────────────────────────────────────────
+// ── Sorting for every group list: A→Z (default), Z→A, newest, oldest ──────────
+const SORT_OPTIONS = [["alpha","A → Z"], ["alpha_desc","Z → A"], ["latest","Newest first"], ["oldest","Oldest first"]];
+
+function useGroupSort(key) {
+  const storeKey = "mb_sort_" + key;
+  const [mode, setMode] = useState(() => { try { return localStorage.getItem(storeKey) || "alpha"; } catch { return "alpha"; } });
+  const change = (m) => { setMode(m); try { localStorage.setItem(storeKey, m); } catch {} };
+  return [mode, change];
+}
+
+function sortGroups(list, mode) {
+  const a = [...list];
+  const name = (g) => String(g.name || "");
+  const byName = (x, y) => name(x).localeCompare(name(y), undefined, { numeric: true, sensitivity: "base" });
+  if (mode === "alpha")      a.sort(byName);
+  else if (mode === "alpha_desc") a.sort((x, y) => byName(y, x));
+  else if (mode === "oldest")     a.sort((x, y) => new Date(x.created_at) - new Date(y.created_at));
+  else                            a.sort((x, y) => new Date(y.created_at) - new Date(x.created_at));
+  return a;
+}
+
+function SortSelect({ value, onChange }) {
+  return (
+    <label style={{ display:"flex", alignItems:"center", gap:8, fontSize:12, color:"var(--text3)", fontWeight:600 }}>
+      Sort
+      <select value={value} onChange={e => onChange(e.target.value)} style={{ ...S.select, width:"auto", padding:"8px 12px", fontSize:12 }} onFocus={onFocus} onBlur={onBlur}>
+        {SORT_OPTIONS.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+      </select>
+    </label>
+  );
+}
+
 // Group name + description with a pencil to rename in place (used by every group list).
 function GroupTitle({ g, apiBase, authHeader, onSaved }) {
   const [editing, setEditing] = useState(false);
@@ -250,6 +282,7 @@ function GroupTitle({ g, apiBase, authHeader, onSaved }) {
 
 function SenderGroupsPage({ authHeader }) {
   const [groups,      setGroups]      = useState([]);
+  const [sortMode, setSortMode] = useGroupSort("SenderGroupsPage");
   const [view,        setView]        = useState("list"); // list | create | detail
   const [activeGroup, setActiveGroup] = useState(null);
   const [accounts,    setAccounts]    = useState([]);
@@ -268,6 +301,7 @@ function SenderGroupsPage({ authHeader }) {
   const [accPass,  setAccPass]  = useState("");
   const [accName,  setAccName]  = useState("");
   const [accImap,  setAccImap]  = useState("");
+  const [editingAccId, setEditingAccId] = useState(null);
   const [accFrom,  setAccFrom]  = useState("");
   const [adding,   setAdding]   = useState(false);
   const [testingId, setTestingId] = useState(null);
@@ -332,6 +366,29 @@ function SenderGroupsPage({ authHeader }) {
     setAdding(false);
   };
 
+  // Load an account into the form to edit it (password stays blank = keep the saved one).
+  const startEditAccount = (a) => {
+    setEditingAccId(a.id); setPreset("custom");
+    setAccHost(a.host); setAccPort(String(a.port)); setAccUser(a.username); setAccPass("");
+    setAccName(a.from_name || ""); setAccFrom(a.from_email || ""); setAccImap(a.imap_host || "");
+  };
+  const cancelEditAccount = () => { setEditingAccId(null); setAccUser(""); setAccPass(""); setAccName(""); setAccImap(""); setAccFrom(""); };
+
+  const handleSaveAccount = async () => {
+    if (!accHost || !accUser) return showMsg("error", "Host and username are required.");
+    setAdding(true);
+    try {
+      const res  = await fetch(`/api/sender-groups/${activeGroup.id}/accounts/${editingAccId}`, {
+        method:"PUT", headers:{ ...authHeader, "Content-Type":"application/json" },
+        body: JSON.stringify({ host:accHost, port:accPort, username:accUser, password:accPass, fromName:accName, imapHost:accImap, fromEmail:accFrom }),
+      });
+      const data = await res.json();
+      if (data.ok) { showMsg("success", data.message); cancelEditAccount(); loadGroup(activeGroup); }
+      else showMsg("error", data.message);
+    } catch { showMsg("error", "Failed to save account."); }
+    setAdding(false);
+  };
+
   const handleRemoveAccount = async (accountId) => {
     try {
       await fetch(`/api/sender-groups/${activeGroup.id}/accounts/${accountId}`, { method:"DELETE", headers: authHeader });
@@ -360,9 +417,9 @@ function SenderGroupsPage({ authHeader }) {
           <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:24 }}>
             <div>
               <div style={{ fontWeight:800, fontSize:22, letterSpacing:"-0.5px" }}>Sender Groups</div>
-              <div style={{ color:"var(--text3)", fontSize:13, marginTop:3 }}>Group multiple SMTP accounts together. Each email is sent from a random account in the group.</div>
+              <div style={{ color:"var(--text3)", fontSize:13, marginTop:3 }}>Group multiple SMTP accounts together. Emails go out from random accounts, but every account sends the same number.</div>
             </div>
-            <button onClick={() => setView("create")} style={{ ...S.btnPrimary }}><Plus size={15}/> New Sender Group</button>
+            <div style={{ display:"flex", alignItems:"center", gap:14 }}><SortSelect value={sortMode} onChange={setSortMode}/><button onClick={() => setView("create")} style={{ ...S.btnPrimary }}><Plus size={15}/> New Sender Group</button></div>
           </div>
 
           {loading && <div style={{ color:"var(--text3)", fontSize:13 }}>Loading...</div>}
@@ -375,7 +432,7 @@ function SenderGroupsPage({ authHeader }) {
           )}
 
           <div style={{ display:"grid", gap:12 }}>
-            {groups.map(g => (
+            {sortGroups(groups, sortMode).map(g => (
               <div key={g.id} style={{ display:"flex", alignItems:"center", gap:16, padding:"16px 20px", background:"var(--surface)", border:"1px solid var(--border)", borderRadius:"var(--radius-lg)", transition:"border-color 0.15s" }}
                 onMouseEnter={e => e.currentTarget.style.borderColor="var(--border2)"}
                 onMouseLeave={e => e.currentTarget.style.borderColor="var(--border)"}>
@@ -445,11 +502,14 @@ function SenderGroupsPage({ authHeader }) {
             {/* Add account form */}
             <div style={S.card}>
               <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:16 }}>
-                <Plus size={15} color="var(--accent)"/>
-                <span style={{ fontWeight:700, fontSize:15 }}>Add SMTP Account</span>
+                {editingAccId ? <Edit2 size={15} color="var(--accent)"/> : <Plus size={15} color="var(--accent)"/>}
+                <span style={{ fontWeight:700, fontSize:15 }}>{editingAccId ? "Edit SMTP Account" : "Add SMTP Account"}</span>
+                {editingAccId && <button onClick={cancelEditAccount} style={{ ...S.btnSecondary, padding:"3px 10px", fontSize:11, marginLeft:"auto" }}><X size={11}/> Cancel Edit</button>}
               </div>
               <div style={{ fontSize:11, color:"var(--text3)", marginBottom:14, lineHeight:1.6 }}>
-                The account will be tested before saving. Only working accounts are added.
+                {editingAccId
+                  ? "Change the display name or From address freely. The connection is only re-tested if you change the host, port, login or password. Leave the password blank to keep the saved one."
+                  : "The account will be tested before saving. Only working accounts are added."}
               </div>
 
               <Field label="Provider Preset">
@@ -470,7 +530,7 @@ function SenderGroupsPage({ authHeader }) {
               </div>
 
               <TextInput label="Email (Username)" value={accUser} onChange={setAccUser} placeholder="info@yourdomain.com"/>
-              <TextInput label="Password" type="password" value={accPass} onChange={setAccPass} placeholder="Email password"/>
+              <TextInput label="Password" type="password" value={accPass} onChange={setAccPass} placeholder={editingAccId ? "Leave blank to keep the saved password" : "Email password"}/>
               <TextInput label="Display Name (optional)" value={accName} onChange={setAccName} placeholder="Company Name" mono={false}/>
               <TextInput label="From Email (optional)" value={accFrom} onChange={setAccFrom} placeholder="e.g. hello@yourdomain.com"/>
               <div style={{ fontSize:10.5, color:"var(--text3)", marginTop:-8, marginBottom:12, lineHeight:1.5 }}>
@@ -481,8 +541,9 @@ function SenderGroupsPage({ authHeader }) {
                 Lets MailBlast read bounce notices from this mailbox. Leave blank to auto-detect from the SMTP host.
               </div>
 
-              <button onClick={handleAddAccount} disabled={adding} style={{ ...S.btnPrimary, width:"100%", marginTop:4 }}>
-                {adding ? <><Loader2 size={14} style={{ animation:"spin 1s linear infinite" }}/> Testing & Adding...</> : <><Plus size={14}/> Add Account</>}
+              <button onClick={editingAccId ? handleSaveAccount : handleAddAccount} disabled={adding} style={{ ...S.btnPrimary, width:"100%", marginTop:4 }}>
+                {adding ? <><Loader2 size={14} style={{ animation:"spin 1s linear infinite" }}/> {editingAccId ? "Saving..." : "Testing & Adding..."}</>
+                  : editingAccId ? <><CheckCircle size={14}/> Save Changes</> : <><Plus size={14}/> Add Account</>}
               </button>
             </div>
 
@@ -509,6 +570,10 @@ function SenderGroupsPage({ authHeader }) {
                         <div style={{ fontSize:11, color:"var(--text3)", fontFamily:"var(--font-mono)" }}>{a.host}:{a.port}{a.from_email ? ` · login ${a.username.slice(0,6)}…` : ""}{a.from_name ? ` · ${a.from_name}` : ""}</div>
                       </div>
                       <div style={{ display:"flex", gap:6 }}>
+                        <button onClick={() => startEditAccount(a)} title="Edit this account (name, From address...)"
+                          style={{ ...S.btnSecondary, fontSize:11, padding:"5px 10px", borderColor: editingAccId === a.id ? "var(--accent)" : undefined, color: editingAccId === a.id ? "var(--accent)" : undefined }}>
+                          <Edit2 size={11}/>
+                        </button>
                         <button onClick={() => handleTestAccount(a.id)} disabled={testingId === a.id}
                           style={{ ...S.btnSecondary, fontSize:11, padding:"5px 10px" }}>
                           {testingId === a.id ? <Loader2 size={11} style={{ animation:"spin 1s linear infinite" }}/> : <Wifi size={11}/>}
@@ -543,6 +608,7 @@ function SenderGroupsPage({ authHeader }) {
 function RecipientGroupsPage({ authHeader }) {
   const navigate = useNavigate();
   const [groups,      setGroups]      = useState([]);
+  const [sortMode, setSortMode] = useGroupSort("RecipientGroupsPage");
   const [view,        setView]        = useState("list");
   const [activeGroup, setActiveGroup] = useState(null);
   const [members,     setMembers]     = useState([]);
@@ -678,7 +744,7 @@ function RecipientGroupsPage({ authHeader }) {
               <div style={{ fontWeight:800, fontSize:22, letterSpacing:"-0.5px" }}>Recipient Groups</div>
               <div style={{ color:"var(--text3)", fontSize:13, marginTop:3 }}>Groups of recipient emails for your campaigns.</div>
             </div>
-            <button onClick={() => setView("create")} style={{ ...S.btnPrimary }}><Plus size={15}/> New Group</button>
+            <div style={{ display:"flex", alignItems:"center", gap:14 }}><SortSelect value={sortMode} onChange={setSortMode}/><button onClick={() => setView("create")} style={{ ...S.btnPrimary }}><Plus size={15}/> New Group</button></div>
           </div>
           {loading && <div style={{ color:"var(--text3)", fontSize:13 }}>Loading...</div>}
           {!loading && groups.length === 0 && (
@@ -689,7 +755,7 @@ function RecipientGroupsPage({ authHeader }) {
             </div>
           )}
           <div style={{ display:"grid", gap:12 }}>
-            {groups.map(g => (
+            {sortGroups(groups, sortMode).map(g => (
               <div key={g.id} style={{ display:"flex", alignItems:"center", gap:16, padding:"16px 20px", background:"var(--surface)", border:"1px solid var(--border)", borderRadius:"var(--radius-lg)", transition:"border-color 0.15s" }}
                 onMouseEnter={e => e.currentTarget.style.borderColor="var(--border2)"}
                 onMouseLeave={e => e.currentTarget.style.borderColor="var(--border)"}>
@@ -862,6 +928,27 @@ function ComposePage({ authHeader }) {
   const [testResult, setTestResult] = useState(null);
   const [saving,     setSaving]     = useState(false);
   const [sending,    setSending]    = useState(false);
+  const [sendingSingle, setSendingSingle] = useState(false);
+  const [campaignName, setCampaignName] = useState("");
+  const [linkOn, setLinkOn] = useState(false);       // link subject & body by number
+  const [linkInfo, setLinkInfo] = useState(null);    // which numbers match between the two chosen groups
+
+  // When both a subject group and a body group are chosen, work out which link numbers they share.
+  useEffect(() => {
+    if (!(useSubjectGroup && useBodyGroup && subjectGroupId && bodyGroupId)) { setLinkInfo(null); return; }
+    let live = true;
+    Promise.all([
+      fetch(`/api/subject-groups/${subjectGroupId}`, { headers: authHeader }).then(r => r.json()),
+      fetch(`/api/body-groups/${bodyGroupId}`, { headers: authHeader }).then(r => r.json()),
+    ]).then(([sj, bd]) => {
+      if (!live || !sj.ok || !bd.ok) return;
+      const sN = new Set(sj.items.filter(i => i.link_no != null).map(i => i.link_no));
+      const bN = new Set(bd.items.filter(i => i.link_no != null).map(i => i.link_no));
+      const both = [...sN].filter(n => bN.has(n)).sort((x, y) => x - y);
+      setLinkInfo({ both, onlySubject: [...sN].filter(n => !bN.has(n)).sort((x, y) => x - y), onlyBody: [...bN].filter(n => !sN.has(n)).sort((x, y) => x - y) });
+    }).catch(() => {});
+    return () => { live = false; };
+  }, [useSubjectGroup, useBodyGroup, subjectGroupId, bodyGroupId]);
   const [progress,   setProgress]   = useState(null);
   const [logs,       setLogs]       = useState([]);
   const logEndRef = useRef();
@@ -946,26 +1033,8 @@ function ComposePage({ authHeader }) {
   const recipientList = parseEmails(to);
   const isBulk = recipientList.length > 1;
 
-  const handleSend = async () => {
-    if (!useSenderGroup && (!smtpHost || !smtpUser || !smtpPass)) return addLog("error", "❌ Fill in SMTP credentials or select a Sender Group.");
-    if (useSenderGroup && !senderGroupId) return addLog("error", "❌ Select a Sender Group.");
-    if (!to)      return addLog("error", "❌ Enter at least one recipient.");
-    if (useSubjectGroup && !subjectGroupId) return addLog("error", "❌ Select a Subject Group.");
-    if (!useSubjectGroup && !subject)       return addLog("error", "❌ Enter a subject or select a Subject Group.");
-    if (useBodyGroup && !bodyGroupId)       return addLog("error", "❌ Select a Body Group.");
-    if (!useBodyGroup && !body)             return addLog("error", "❌ Write a message body or select a Body Group.");
-    if (useAttachmentGroup && !attachmentGroupId) return addLog("error", "❌ Select an Attachment Group.");
-    if (recipientList.length === 0) return addLog("error", "❌ No valid emails found.");
-
-    const min = parseFloat(minDelay)||30;
-    const max = parseFloat(maxDelay)||60;
-    if (min > max) return addLog("error", "❌ Min delay > max delay.");
-
-    setSending(true);
-
-    const selectedGroup = senderGroups.find(g => String(g.id) === String(senderGroupId));
-    addLog("info", `🚀 Starting background campaign — ${recipientList.length} recipient(s)${useSenderGroup ? ` via "${selectedGroup?.name}"` : ""}...`);
-
+  // The settings in the form, packaged for the server (used by both Start Campaign and Send single email).
+  const buildFormData = (min, max) => {
     const fd = new FormData();
     if (!useSenderGroup) {
       fd.append("smtpHost", smtpHost); fd.append("smtpPort", smtpPort);
@@ -989,13 +1058,39 @@ function ComposePage({ authHeader }) {
     if (!useSenderGroup && imapHost.trim()) fd.append("imapHost", imapHost.trim());
     if (!useSenderGroup && fromEmail.trim()) fd.append("fromEmail", fromEmail.trim());
     fd.append("unsubscribe", includeUnsub ? "true" : "false");
-    fd.append("name", subject || "Campaign");
+    fd.append("name", campaignName.trim() || (useSubjectGroup ? (subjectGroups.find(g => String(g.id) === String(subjectGroupId)) || {}).name : subject) || "Campaign");
     fd.append("minDelay", min);    fd.append("maxDelay", max);
+    if (useSubjectGroup && useBodyGroup && linkOn) fd.append("linkMode", "true");
     if (useAttachmentGroup && attachmentGroupId) {
       fd.append("attachmentGroupId", attachmentGroupId);
     } else {
       attachments.forEach(f => fd.append("attachments", f, f.name));
     }
+    return fd;
+  };
+
+  const handleSend = async () => {
+    if (!useSenderGroup && (!smtpHost || !smtpUser || !smtpPass)) return addLog("error", "❌ Fill in SMTP credentials or select a Sender Group.");
+    if (useSenderGroup && !senderGroupId) return addLog("error", "❌ Select a Sender Group.");
+    if (!to)      return addLog("error", "❌ Enter at least one recipient.");
+    if (useSubjectGroup && !subjectGroupId) return addLog("error", "❌ Select a Subject Group.");
+    if (!useSubjectGroup && !subject)       return addLog("error", "❌ Enter a subject or select a Subject Group.");
+    if (useBodyGroup && !bodyGroupId)       return addLog("error", "❌ Select a Body Group.");
+    if (!useBodyGroup && !body)             return addLog("error", "❌ Write a message body or select a Body Group.");
+    if (useAttachmentGroup && !attachmentGroupId) return addLog("error", "❌ Select an Attachment Group.");
+    if (recipientList.length === 0) return addLog("error", "❌ No valid emails found.");
+    if (linkOn && useSubjectGroup && useBodyGroup && linkInfo && linkInfo.both.length === 0) return addLog("error", "❌ Linked mode: no number is shared by the subject group and the body group.");
+
+    const min = parseFloat(minDelay)||30;
+    const max = parseFloat(maxDelay)||60;
+    if (min > max) return addLog("error", "❌ Min delay > max delay.");
+
+    setSending(true);
+
+    const selectedGroup = senderGroups.find(g => String(g.id) === String(senderGroupId));
+    addLog("info", `🚀 Starting background campaign — ${recipientList.length} recipient(s)${useSenderGroup ? ` via "${selectedGroup?.name}"` : ""}...`);
+
+    const fd = buildFormData(min, max);
 
     try {
       const res  = await fetch("/api/campaigns", { method:"POST", headers: authHeader, body:fd });
@@ -1010,6 +1105,26 @@ function ComposePage({ authHeader }) {
       }
     } catch (err) { addLog("error", `❌ Network error: ${err.message}`); }
     setSending(false);
+  };
+
+  // Sends ONE email right now (no campaign is created) — for testing a sender / subject / body.
+  const handleSendSingle = async () => {
+    if (!useSenderGroup && (!smtpHost || !smtpUser || !smtpPass)) return addLog("error", "❌ Fill in SMTP credentials or select a Sender Group.");
+    if (useSenderGroup && !senderGroupId) return addLog("error", "❌ Select a Sender Group.");
+    if (recipientList.length !== 1) return addLog("error", "❌ Single email: put exactly ONE address in the To box.");
+    if (useSubjectGroup && !subjectGroupId) return addLog("error", "❌ Select a Subject Group.");
+    if (!useSubjectGroup && !subject)       return addLog("error", "❌ Enter a subject or select a Subject Group.");
+    if (useBodyGroup && !bodyGroupId)       return addLog("error", "❌ Select a Body Group.");
+    if (!useBodyGroup && !body)             return addLog("error", "❌ Write a message body or select a Body Group.");
+    setSendingSingle(true);
+    addLog("info", `✉ Sending one email to ${recipientList[0]}...`);
+    try {
+      const res  = await fetch("/api/send-single", { method:"POST", headers: authHeader, body: buildFormData(1, 1) });
+      const data = await res.json();
+      if (data.ok) addLog("success", `✅ ${data.message}${data.details && data.details.linkNo ? ` (link #${data.details.linkNo})` : ""} — subject: "${data.details ? data.details.subject : ""}"`);
+      else addLog("error", `❌ ${data.message}`);
+    } catch (err) { addLog("error", `❌ Network error: ${err.message}`); }
+    setSendingSingle(false);
   };
 
   const addFiles = files => {
@@ -1112,7 +1227,7 @@ function ComposePage({ authHeader }) {
                 <Field label="Sender Group">
                   <select value={senderGroupId} onChange={e => setSenderGroupId(e.target.value)} style={S.select} onFocus={onFocus} onBlur={onBlur}>
                     <option value="">— Select a group —</option>
-                    {senderGroups.map(g => (
+                    {sortGroups(senderGroups, "alpha").map(g => (
                       <option key={g.id} value={g.id}>{g.name} ({g.account_count} accounts)</option>
                     ))}
                   </select>
@@ -1190,7 +1305,7 @@ function ComposePage({ authHeader }) {
             <>
               <select value={attachmentGroupId} onChange={e => setAttachmentGroupId(e.target.value)} style={S.select} onFocus={onFocus} onBlur={onBlur}>
                 <option value="">— Select an attachment group —</option>
-                {attachmentGroups.map(g => <option key={g.id} value={g.id}>{g.name} ({g.item_count} files)</option>)}
+                {sortGroups(attachmentGroups, "alpha").map(g => <option key={g.id} value={g.id}>{g.name} ({g.item_count} files)</option>)}
               </select>
               {attachmentGroupId && (
                 <div style={{ marginTop:8, padding:"8px 12px", background:"rgba(249,115,22,0.08)", border:"1px solid rgba(249,115,22,0.25)", borderRadius:"var(--radius)", fontSize:12, color:"#f97316", lineHeight:1.6 }}>
@@ -1209,6 +1324,12 @@ function ComposePage({ authHeader }) {
             <Mail size={16} color="var(--accent)"/>
             <span style={{ fontWeight:700, fontSize:16, letterSpacing:"-0.3px" }}>Compose Email</span>
           </div>
+
+          <Field label="Campaign name (optional)">
+            <input value={campaignName} onChange={e => setCampaignName(e.target.value)} placeholder="e.g. November outreach — batch 1"
+              style={{ ...S.input, fontFamily:"var(--font-display)" }} onFocus={onFocus} onBlur={onBlur}/>
+            <div style={{ fontSize:11, color:"var(--text3)", marginTop:4 }}>How this campaign is listed. Leave empty to use the subject.</div>
+          </Field>
 
           <Field label={<span style={{ display:"flex", alignItems:"center", gap:6 }}>To{recipientList.length>0&&(<span style={{ ...S.chip, background:isBulk?"var(--amber-dim)":"var(--accent-dim)", color:isBulk?"var(--amber)":"var(--accent)", fontWeight:600 }}>{isBulk?<><Users size={10}/> {recipientList.length} recipients</>:"1 recipient"}</span>)}</span>}>
             <textarea value={to} onChange={e => setTo(e.target.value)}
@@ -1234,7 +1355,7 @@ function ComposePage({ authHeader }) {
               <>
                 <select value={subjectGroupId} onChange={e => setSubjectGroupId(e.target.value)} style={S.select} onFocus={onFocus} onBlur={onBlur}>
                   <option value="">— Select a subject group —</option>
-                  {subjectGroups.map(g => <option key={g.id} value={g.id}>{g.name} ({g.item_count} subjects)</option>)}
+                  {sortGroups(subjectGroups, "alpha").map(g => <option key={g.id} value={g.id}>{g.name} ({g.item_count} subjects)</option>)}
                 </select>
                 {subjectGroupId && (
                   <div style={{ marginTop:8, padding:"8px 12px", background:"rgba(139,92,246,0.06)", border:"1px solid rgba(139,92,246,0.2)", borderRadius:"var(--radius)", fontSize:12, color:"#8b5cf6", lineHeight:1.6 }}>
@@ -1270,7 +1391,7 @@ function ComposePage({ authHeader }) {
               <>
                 <select value={bodyGroupId} onChange={e => setBodyGroupId(e.target.value)} style={S.select} onFocus={onFocus} onBlur={onBlur}>
                   <option value="">— Select a body group —</option>
-                  {bodyGroups.map(g => <option key={g.id} value={g.id}>{g.name} ({g.item_count} bodies)</option>)}
+                  {sortGroups(bodyGroups, "alpha").map(g => <option key={g.id} value={g.id}>{g.name} ({g.item_count} bodies)</option>)}
                 </select>
                 {bodyGroupId && (
                   <div style={{ marginTop:8, padding:"8px 12px", background:"rgba(139,92,246,0.06)", border:"1px solid rgba(139,92,246,0.2)", borderRadius:"var(--radius)", fontSize:12, color:"#8b5cf6", lineHeight:1.6 }}>
@@ -1280,6 +1401,28 @@ function ComposePage({ authHeader }) {
               </>
             )}
           </div>
+
+          {/* ── Link subject & body ── */}
+          {useSubjectGroup && useBodyGroup && subjectGroupId && bodyGroupId && (
+            <div style={{ marginBottom:16, padding:"12px 14px", borderRadius:"var(--radius)", background:"rgba(139,92,246,0.06)", border:"1px solid rgba(139,92,246,0.25)" }}>
+              <label style={{ display:"flex", alignItems:"center", gap:8, cursor:"pointer" }}>
+                <input type="checkbox" checked={linkOn} onChange={e => setLinkOn(e.target.checked)} style={{ accentColor:"#8b5cf6" }}/>
+                <span style={{ fontSize:13, fontWeight:700, color:"#8b5cf6" }}>🔗 Link subject &amp; body by number</span>
+              </label>
+              <div style={{ fontSize:11.5, color:"var(--text3)", marginTop:6, lineHeight:1.6 }}>
+                A subject and a body with the <b>same Link #</b> are always sent together. Every pair is used equally often.
+              </div>
+              {linkOn && linkInfo && (
+                <div style={{ marginTop:8, fontSize:12, lineHeight:1.7 }}>
+                  {linkInfo.both.length > 0
+                    ? <div style={{ color:"var(--green)" }}>✓ {linkInfo.both.length} pair{linkInfo.both.length !== 1 ? "s" : ""} will be used: {linkInfo.both.map(n => `#${n}`).join(" ")}</div>
+                    : <div style={{ color:"var(--red)" }}>✗ No number is used in both groups. Give a subject and a body the same Link # on their group pages.</div>}
+                  {linkInfo.onlySubject.length > 0 && <div style={{ color:"var(--amber)" }}>Subjects only (ignored): {linkInfo.onlySubject.map(n => `#${n}`).join(" ")}</div>}
+                  {linkInfo.onlyBody.length > 0 && <div style={{ color:"var(--amber)" }}>Bodies only (ignored): {linkInfo.onlyBody.map(n => `#${n}`).join(" ")}</div>}
+                </div>
+              )}
+            </div>
+          )}
 
         </div>
 
@@ -1299,6 +1442,10 @@ function ComposePage({ authHeader }) {
           <button onClick={handleSend} disabled={sending}
             style={{ ...S.btnPrimary, opacity:sending?0.6:1, boxShadow:!sending?"0 0 18px rgba(0,229,255,0.2)":"none", minWidth:160 }}>
             {sending?<><Loader2 size={15} style={{ animation:"spin 1s linear infinite" }}/> Starting...</>:<><Send size={15}/> {recipientList.length>0?`Start Campaign · ${recipientList.length}`:"Start Campaign"}</>}
+          </button>
+          <button onClick={handleSendSingle} disabled={sending || sendingSingle} title="Send ONE email right now, without creating a campaign (needs exactly one address in To)"
+            style={{ ...S.btnSecondary, opacity:(sending || sendingSingle) ? 0.6 : 1 }}>
+            {sendingSingle ? <><Loader2 size={13} style={{ animation:"spin 1s linear infinite" }}/> Sending...</> : <><Mail size={13}/> Send single email</>}
           </button>
           <div style={{ flex:1 }}/>
           <button onClick={() => setLogs([])} style={S.btnSecondary}><RefreshCw size={12}/> Clear Log</button>
@@ -1325,6 +1472,7 @@ function ComposePage({ authHeader }) {
 //         field, multiline, hasHtml, color, colorDim, colorFaint, icon }
 function ItemGroupsPage({ authHeader, cfg }) {
   const [groups,      setGroups]      = useState([]);
+  const [sortMode, setSortMode] = useGroupSort(cfg.apiBase);
   const [view,        setView]        = useState("list"); // list | create | detail
   const [activeGroup, setActiveGroup] = useState(null);
   const [items,       setItems]       = useState([]);
@@ -1338,6 +1486,7 @@ function ItemGroupsPage({ authHeader, cfg }) {
   // Add/edit item form
   const [itemText,  setItemText]  = useState("");
   const [itemHtml,  setItemHtml]  = useState(false);
+  const [itemLink, setItemLink] = useState("");
   const [editingId, setEditingId] = useState(null);
   const [saving,    setSaving]    = useState(false);
 
@@ -1373,6 +1522,15 @@ function ItemGroupsPage({ authHeader, cfg }) {
     } catch { showMsg("error", "Failed to create group."); }
   };
 
+  const handleDuplicate = async (g) => {
+    try {
+      const res  = await fetch(`${cfg.apiBase}/${g.id}/duplicate`, { method:"POST", headers:{ ...authHeader, "Content-Type":"application/json" }, body:"{}" });
+      const data = await res.json();
+      showMsg(data.ok ? "success" : "error", data.message);
+      if (data.ok) loadGroups();
+    } catch { showMsg("error", "Failed to duplicate."); }
+  };
+
   const handleDelete = async (id) => {
     if (!confirm(`Delete this group and all its ${cfg.nounPlural}?`)) return;
     try {
@@ -1381,9 +1539,9 @@ function ItemGroupsPage({ authHeader, cfg }) {
     } catch {}
   };
 
-  const resetForm = () => { setItemText(""); setItemHtml(false); setEditingId(null); };
+  const resetForm = () => { setItemText(""); setItemHtml(false); setItemLink(""); setEditingId(null); };
 
-  const buildPayload = () => ({ [cfg.field]: itemText, ...(cfg.hasHtml ? { isHtml: itemHtml } : {}) });
+  const buildPayload = () => ({ [cfg.field]: itemText, ...(cfg.hasHtml ? { isHtml: itemHtml } : {}), ...(cfg.linkable ? { linkNo: itemLink === "" ? null : itemLink } : {}) });
 
   const handleSaveItem = async () => {
     if (!itemText.trim()) return showMsg("error", `${cfg.noun[0].toUpperCase()+cfg.noun.slice(1)} is required.`);
@@ -1412,6 +1570,7 @@ function ItemGroupsPage({ authHeader, cfg }) {
   const handleEdit = (it) => {
     setEditingId(it.id);
     setItemText(it[cfg.field]);
+    setItemLink(it.link_no == null ? "" : String(it.link_no));
     if (cfg.hasHtml) setItemHtml(it.is_html);
   };
 
@@ -1435,7 +1594,7 @@ function ItemGroupsPage({ authHeader, cfg }) {
               <div style={{ fontWeight:800, fontSize:22, letterSpacing:"-0.5px" }}>{cfg.title}</div>
               <div style={{ color:"var(--text3)", fontSize:13, marginTop:3 }}>{cfg.subtitle}</div>
             </div>
-            <button onClick={() => setView("create")} style={{ ...S.btnPrimary }}><Plus size={15}/> New {cfg.title.slice(0,-1)}</button>
+            <div style={{ display:"flex", alignItems:"center", gap:14 }}><SortSelect value={sortMode} onChange={setSortMode}/><button onClick={() => setView("create")} style={{ ...S.btnPrimary }}><Plus size={15}/> New {cfg.title.slice(0,-1)}</button></div>
           </div>
 
           {loading && <div style={{ color:"var(--text3)", fontSize:13 }}>Loading...</div>}
@@ -1448,7 +1607,7 @@ function ItemGroupsPage({ authHeader, cfg }) {
           )}
 
           <div style={{ display:"grid", gap:12 }}>
-            {groups.map(g => (
+            {sortGroups(groups, sortMode).map(g => (
               <div key={g.id} style={{ display:"flex", alignItems:"center", gap:16, padding:"16px 20px", background:"var(--surface)", border:"1px solid var(--border)", borderRadius:"var(--radius-lg)", transition:"border-color 0.15s" }}
                 onMouseEnter={e => e.currentTarget.style.borderColor="var(--border2)"}
                 onMouseLeave={e => e.currentTarget.style.borderColor="var(--border)"}>
@@ -1465,6 +1624,11 @@ function ItemGroupsPage({ authHeader, cfg }) {
                   <button onClick={() => loadGroup(g)} style={{ ...S.btnSecondary, fontSize:12, padding:"7px 14px" }}>
                     <ChevronRight size={14}/> Manage
                   </button>
+                  {cfg.linkable && (
+                    <button onClick={() => handleDuplicate(g)} title="Duplicate this group, then edit the copy" style={{ ...S.btnSecondary, fontSize:12, padding:"7px 12px" }}>
+                      <Copy size={13}/> Duplicate
+                    </button>
+                  )}
                   <button onClick={() => handleDelete(g.id)} style={{ ...S.btnSecondary, fontSize:12, padding:"7px 10px" }}
                     onMouseEnter={e => { e.currentTarget.style.borderColor="var(--red)"; e.currentTarget.style.color="var(--red)"; }}
                     onMouseLeave={e => { e.currentTarget.style.borderColor="var(--border2)"; e.currentTarget.style.color="var(--text2)"; }}>
@@ -1547,6 +1711,16 @@ function ItemGroupsPage({ authHeader, cfg }) {
                 </Field>
               )}
 
+              {cfg.linkable && (
+                <Field label="Link # (optional)">
+                  <input type="number" min="1" max="9999" value={itemLink} onChange={e => setItemLink(e.target.value)} placeholder="e.g. 1"
+                    style={{ ...S.input, width:120 }} onFocus={onFocus} onBlur={onBlur}/>
+                  <div style={{ fontSize:11, color:"var(--text3)", marginTop:6, lineHeight:1.6 }}>
+                    Give a subject and a body the <b>same number</b> and a campaign can send them together as a pair. Leave empty for no link.
+                  </div>
+                </Field>
+              )}
+
               <button onClick={handleSaveItem} disabled={saving || (!editingId && items.length >= cfg.max)}
                 style={{ ...S.btnPrimary, width:"100%", background:cfg.color, boxShadow:`0 0 18px ${cfg.colorDim}`, opacity:(saving || (!editingId && items.length >= cfg.max)) ? 0.5 : 1 }}>
                 {saving ? <><Loader2 size={14} style={{ animation:"spin 1s linear infinite" }}/> Saving...</>
@@ -1561,7 +1735,13 @@ function ItemGroupsPage({ authHeader, cfg }) {
             {/* Items list */}
             <div style={{ ...S.card, padding:0, overflow:"hidden" }}>
               <div style={{ padding:"16px 20px", borderBottom:"1px solid var(--border)", display:"flex", alignItems:"center", justifyContent:"space-between" }}>
-                <span style={{ fontWeight:700, fontSize:15, textTransform:"capitalize" }}>{cfg.nounPlural}</span>
+                <span style={{ fontWeight:700, fontSize:15, textTransform:"capitalize" }}>{cfg.nounPlural}
+                  {cfg.linkable && items.some(it => it.link_no != null) && (
+                    <span style={{ fontWeight:500, fontSize:11, textTransform:"none", color:"var(--text3)", marginLeft:10 }}>
+                      links: {[...new Set(items.filter(it => it.link_no != null).map(it => it.link_no))].sort((a, b) => a - b).map(n => `#${n}`).join(" ")}
+                    </span>
+                  )}
+                </span>
                 <span style={{ ...S.chip, background:"var(--surface2)", color:"var(--text2)" }}>{items.length}/{cfg.max}</span>
               </div>
 
@@ -1579,6 +1759,7 @@ function ItemGroupsPage({ authHeader, cfg }) {
                         {i+1}
                       </div>
                       <div style={{ flex:1, minWidth:0 }}>
+                        {cfg.linkable && it.link_no != null && <span style={{ ...S.chip, background:"rgba(139,92,246,0.15)", color:"#8b5cf6", marginBottom:4, fontSize:10 }}>🔗 Link #{it.link_no}</span>}
                         {cfg.multiline ? (
                           <>
                             <div style={{ fontSize:12, color:"var(--text2)", lineHeight:1.5, overflow:"hidden", display:"-webkit-box", WebkitLineClamp:3, WebkitBoxOrient:"vertical" }}>
@@ -1631,7 +1812,7 @@ const SUBJECT_CFG = {
   field:"subject", multiline:false, hasHtml:false,
   color:"#8b5cf6", colorDim:"rgba(139,92,246,0.15)", colorFaint:"rgba(139,92,246,0.06)",
   namePlaceholder:"e.g. Summer Subject Lines",
-  max:MAX_ITEMS,
+  linkable:true, max:MAX_ITEMS,
   subtitle:`Add up to ${MAX_ITEMS} subject lines per group. Each recipient gets a randomly picked subject. Use {{email}} / {{domain}} to personalise.`,
   icon:(size, opacity) => <Type size={size} color="#8b5cf6" style={opacity ? { opacity, display:"block", margin:"0 auto" } : undefined}/>,
 };
@@ -1641,7 +1822,7 @@ const BODY_CFG = {
   field:"body", multiline:true, hasHtml:true,
   color:"#0ea5e9", colorDim:"rgba(14,165,233,0.15)", colorFaint:"rgba(14,165,233,0.06)",
   namePlaceholder:"e.g. Summer Email Bodies",
-  max:MAX_ITEMS,
+  linkable:true, max:MAX_ITEMS,
   subtitle:`Add up to ${MAX_ITEMS} message bodies per group. Each recipient gets a randomly picked body. Use {{email}} / {{domain}} to personalise.`,
   icon:(size, opacity) => <FileText size={size} color="#0ea5e9" style={opacity ? { opacity, display:"block", margin:"0 auto" } : undefined}/>,
 };
@@ -1655,6 +1836,7 @@ const fmtSize = (b) => b > 1048576 ? `${(b/1048576).toFixed(1)} MB` : `${Math.ma
 
 function AttachmentGroupsPage({ authHeader }) {
   const [groups,      setGroups]      = useState([]);
+  const [sortMode, setSortMode] = useGroupSort("AttachmentGroupsPage");
   const [view,        setView]        = useState("list");
   const [activeGroup, setActiveGroup] = useState(null);
   const [items,       setItems]       = useState([]);
@@ -1749,7 +1931,7 @@ function AttachmentGroupsPage({ authHeader }) {
               <div style={{ fontWeight:800, fontSize:22, letterSpacing:"-0.5px" }}>Attachment Groups</div>
               <div style={{ color:"var(--text3)", fontSize:13, marginTop:3 }}>Add up to 10 files per group. Each recipient gets a randomly picked attachment.</div>
             </div>
-            <button onClick={() => setView("create")} style={{ ...S.btnPrimary }}><Plus size={15}/> New Attachment Group</button>
+            <div style={{ display:"flex", alignItems:"center", gap:14 }}><SortSelect value={sortMode} onChange={setSortMode}/><button onClick={() => setView("create")} style={{ ...S.btnPrimary }}><Plus size={15}/> New Attachment Group</button></div>
           </div>
 
           {loading && <div style={{ color:"var(--text3)", fontSize:13 }}>Loading...</div>}
@@ -1762,7 +1944,7 @@ function AttachmentGroupsPage({ authHeader }) {
           )}
 
           <div style={{ display:"grid", gap:12 }}>
-            {groups.map(g => (
+            {sortGroups(groups, sortMode).map(g => (
               <div key={g.id} style={{ display:"flex", alignItems:"center", gap:16, padding:"16px 20px", background:"var(--surface)", border:"1px solid var(--border)", borderRadius:"var(--radius-lg)", transition:"border-color 0.15s" }}
                 onMouseEnter={e => e.currentTarget.style.borderColor="var(--border2)"}
                 onMouseLeave={e => e.currentTarget.style.borderColor="var(--border)"}>
@@ -2291,6 +2473,8 @@ function CampaignDetailPage({ authHeader }) {
   const [recent,   setRecent]   = useState([]);
   const [stats,    setStats]    = useState(null);
   const [monitoring, setMonitoring] = useState([]);
+  const [senders,  setSenders]  = useState([]);
+  const [editing,  setEditing]  = useState(false);
   const [rule,     setRule]     = useState(null);
   const [filter,   setFilter]   = useState("all");
   const [loading,  setLoading]  = useState(true);
@@ -2304,7 +2488,7 @@ function CampaignDetailPage({ authHeader }) {
     try {
       const res  = await fetch(`/api/campaigns/${id}?filter=${filter}&limit=200`, { headers: authHeader });
       const data = await res.json();
-      if (data.ok) { setCampaign(data.campaign); setRecent(data.recent); setStats(data.stats); setMonitoring(data.monitoring || []); setRule(data.rule); }
+      if (data.ok) { setCampaign(data.campaign); setRecent(data.recent); setStats(data.stats); setMonitoring(data.monitoring || []); setSenders(data.senders || []); setRule(data.rule); }
       else setError(data.message || "Not found.");
     } catch { setError("Failed to load."); }
     setLoading(false);
@@ -2345,6 +2529,7 @@ function CampaignDetailPage({ authHeader }) {
   return (
     <div style={{ flex:1, padding:"28px 32px", overflowY:"auto" }}>
       <Toast msg={msg}/>
+      {editing && campaign && <EditCampaignModal campaign={campaign} authHeader={authHeader} onClose={() => setEditing(false)} onSaved={(m) => { showMsg("success", m); load(); }}/>}
       <div style={{ display:"flex", alignItems:"center", gap:12, marginBottom:24 }}>
         <button onClick={() => navigate("/campaigns")} style={{ ...S.btnSecondary, width:"fit-content" }}><ArrowLeft size={13}/> Back</button>
         <div style={{ fontWeight:800, fontSize:22, letterSpacing:"-0.5px", flex:1, minWidth:0, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>
@@ -2383,10 +2568,15 @@ function CampaignDetailPage({ authHeader }) {
             <div style={{ display:"flex", gap:10, marginTop:16, flexWrap:"wrap", alignItems:"center" }}>
               {campaign.status === "running" && <button onClick={() => action("pause")}  style={{ ...S.btnSecondary }}>⏸ Pause</button>}
               {campaign.status === "paused"  && <button onClick={() => action("resume")} style={{ ...S.btnPrimary }}>▶ Resume</button>}
+              {campaign.status === "stopped" && stats.by.pending > 0 && <button onClick={() => action("resume")} style={{ ...S.btnPrimary }}>▶ Continue ({stats.by.pending} left)</button>}
+              {(campaign.status === "stopped" || campaign.status === "paused") && (
+                <button onClick={() => setEditing(true)} style={{ ...S.btnSecondary, borderColor:"var(--accent)", color:"var(--accent)" }}><Edit2 size={13}/> Edit settings</button>
+              )}
               {active && <button onClick={() => action("stop")} style={{ ...S.btnSecondary, borderColor:"var(--red)", color:"var(--red)" }}>⏹ Stop</button>}
               <button onClick={checkBounces} disabled={busy==="check" || stats.attempted === 0} style={{ ...S.btnSecondary }} title="Read the sending mailbox now and look for bounce notices">
                 {busy==="check" ? <><Loader2 size={13} style={{ animation:"spin 1s linear infinite" }}/> Checking...</> : <><Inbox size={13}/> Check bounces now</>}
               </button>
+              <button onClick={() => navigate(`/campaigns/${id}/recipients`)} style={{ ...S.btnSecondary }}><ListChecks size={13}/> View all recipients</button>
               <div style={{ flex:1 }}/>
               <button onClick={downloadReport} disabled={busy==="report" || stats.attempted === 0}
                 style={{ ...S.btnPrimary, background: campaign.status === "completed" ? "var(--green)" : "var(--accent)", padding:"9px 18px" }}>
@@ -2398,6 +2588,8 @@ function CampaignDetailPage({ authHeader }) {
               <span>{campaign.unsubscribe_enabled === false ? "🔕 Unsubscribe link OFF" : "✉ Unsubscribe link ON"}</span>
               <span>🛡 {ruleText} — <span style={{ color:"var(--accent)", cursor:"pointer" }} onClick={() => navigate("/settings")}>change in Settings</span></span>
               {active && <span>Auto-refreshing — safe to close the browser.</span>}
+              {campaign.completion_notice_sent_at && <span>📧 Completion email with the report was sent</span>}
+              {campaign.completion_notice_error && <span style={{ color:"var(--amber)" }}>⚠ Completion email failed: {campaign.completion_notice_error}</span>}
             </div>
           </div>
 
@@ -2432,6 +2624,22 @@ function CampaignDetailPage({ authHeader }) {
             )}
           </div>
 
+          {senders.length > 1 && (
+            <div style={{ ...S.card, marginBottom:20, padding:"16px 20px" }}>
+              <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:10 }}>
+                <Users size={14} color="var(--accent)"/><span style={{ fontWeight:700, fontSize:13 }}>Emails per sender</span>
+                <span style={{ fontSize:11, color:"var(--text3)" }}>random order, equal share</span>
+              </div>
+              {(() => { const max = Math.max(...senders.map(x => x.n), 1); return senders.map(x => (
+                <div key={x.sender} style={{ display:"flex", alignItems:"center", gap:10, fontSize:12, fontFamily:"var(--font-mono)", marginBottom:5 }}>
+                  <span style={{ width:230, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap", color:"var(--text2)" }}>{x.sender}</span>
+                  <div style={{ flex:1, height:8, background:"var(--border)", borderRadius:4, overflow:"hidden" }}><div style={{ height:"100%", width:`${(x.n / max) * 100}%`, background:"var(--accent)" }}/></div>
+                  <span style={{ width:40, textAlign:"right" }}>{x.n}</span>
+                </div>
+              )); })()}
+            </div>
+          )}
+
           <div style={{ ...S.card, padding:0, overflow:"hidden" }}>
             <div style={{ padding:"14px 20px", borderBottom:"1px solid var(--border)", display:"flex", alignItems:"center", gap:10, flexWrap:"wrap" }}>
               <span style={{ fontWeight:700, fontSize:15, marginRight:6 }}>Recipients</span>
@@ -2443,7 +2651,8 @@ function CampaignDetailPage({ authHeader }) {
                     color: filter===k ? "var(--accent)" : "var(--text3)" }}>{label}</button>
               ))}
               <div style={{ flex:1 }}/>
-              <span style={{ ...S.chip, background:"var(--surface2)", color:"var(--text2)" }}>showing {recent.length}</span>
+              <span style={{ ...S.chip, background:"var(--surface2)", color:"var(--text2)" }}>latest {recent.length}</span>
+              <button onClick={() => navigate(`/campaigns/${id}/recipients`)} style={{ ...S.btnSecondary, padding:"4px 12px", fontSize:12, borderColor:"var(--accent)", color:"var(--accent)" }}>View all {stats.total.toLocaleString()} →</button>
             </div>
             {recent.length === 0 && <div style={{ padding:"40px 20px", textAlign:"center", color:"var(--text3)", fontSize:13 }}>Nothing here yet.</div>}
             <div style={{ maxHeight:520, overflowY:"auto", fontFamily:"var(--font-mono)", fontSize:12 }}>
@@ -2464,6 +2673,272 @@ function CampaignDetailPage({ authHeader }) {
             </div>
           </div>
         </>
+      )}
+    </div>
+  );
+}
+
+// ─── EDIT A STOPPED / PAUSED CAMPAIGN ─────────────────────────────────────────
+function EditCampaignModal({ campaign, authHeader, onClose, onSaved }) {
+  const [senderGroups,  setSenderGroups]  = useState([]);
+  const [subjectGroups, setSubjectGroups] = useState([]);
+  const [bodyGroups,    setBodyGroups]    = useState([]);
+
+  const [name, setName] = useState(campaign.name || "");
+  const [senderGroupId, setSenderGroupId] = useState("");            // "" = keep the current sender
+  const [subjectMode, setSubjectMode] = useState(campaign.subject_group_id ? "group" : "single");
+  const [subjectGroupId, setSubjectGroupId] = useState(campaign.subject_group_id ? String(campaign.subject_group_id) : "");
+  const [subject, setSubject] = useState(campaign.subject || "");
+  const [bodyMode, setBodyMode] = useState(campaign.body_group_id ? "group" : "single");
+  const [bodyGroupId, setBodyGroupId] = useState(campaign.body_group_id ? String(campaign.body_group_id) : "");
+  const [body, setBody] = useState(campaign.body || "");
+  const [isHtml, setIsHtml] = useState(!!campaign.is_html);
+  const [linkOn, setLinkOn] = useState(!!campaign.link_mode);
+  const [minDelay, setMinDelay] = useState(String(campaign.min_delay ?? 30));
+  const [maxDelay, setMaxDelay] = useState(String(campaign.max_delay ?? 60));
+  const [unsubOn, setUnsubOn] = useState(campaign.unsubscribe_enabled !== false);
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState("");
+
+  useEffect(() => {
+    const get = (url, set) => fetch(url, { headers: authHeader }).then(r => r.json()).then(d => { if (d.ok) set(d.groups); }).catch(() => {});
+    get("/api/sender-groups", setSenderGroups); get("/api/subject-groups", setSubjectGroups); get("/api/body-groups", setBodyGroups);
+  }, []);
+
+  const currentSender = campaign.sender_group_name ? `group “${campaign.sender_group_name}”` : (campaign.from_email || campaign.smtp_user || "single SMTP account");
+
+  const save = async () => {
+    setErr("");
+    if (subjectMode === "group" && !subjectGroupId) return setErr("Choose a subject group (or switch to a single subject).");
+    if (bodyMode === "group" && !bodyGroupId)       return setErr("Choose a body group (or switch to a single body).");
+    setSaving(true);
+    try {
+      const payload = {
+        name, minDelay, maxDelay, unsubscribe: unsubOn,
+        subjectMode, subjectGroupId, subject, bodyMode, bodyGroupId, body, isHtml,
+        linkMode: subjectMode === "group" && bodyMode === "group" && linkOn,
+        ...(senderGroupId ? { senderGroupId } : {}),
+      };
+      const res = await fetch(`/api/campaigns/${campaign.id}`, { method:"PUT", headers:{ ...authHeader, "Content-Type":"application/json" }, body: JSON.stringify(payload) });
+      const d = await res.json();
+      if (d.ok) { onSaved(d.message); onClose(); } else setErr(d.message || "Could not save.");
+    } catch { setErr("Could not save."); }
+    setSaving(false);
+  };
+
+  const Seg = ({ value, onChange }) => (
+    <div style={{ display:"inline-flex", border:"1px solid var(--border2)", borderRadius:"var(--radius)", overflow:"hidden" }}>
+      {[["single","Single"],["group","Group"]].map(([k, l]) => (
+        <button key={k} onClick={() => onChange(k)} style={{ padding:"4px 12px", fontSize:11, fontWeight:700, border:"none", cursor:"pointer",
+          background: value === k ? "var(--accent-dim)" : "transparent", color: value === k ? "var(--accent)" : "var(--text3)" }}>{l}</button>
+      ))}
+    </div>
+  );
+
+  return (
+    <div onClick={onClose} style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.62)", zIndex:100, display:"flex", alignItems:"center", justifyContent:"center", padding:20 }}>
+      <div onClick={e => e.stopPropagation()} style={{ ...S.card, width:"100%", maxWidth:640, maxHeight:"90vh", overflowY:"auto" }}>
+        <div style={{ display:"flex", alignItems:"center", gap:10, marginBottom:6 }}>
+          <Edit2 size={17} color="var(--accent)"/><span style={{ fontWeight:800, fontSize:18, flex:1 }}>Edit campaign</span>
+          <button onClick={onClose} style={{ ...S.btnSecondary, padding:"4px 10px" }}><X size={13}/></button>
+        </div>
+        <div style={{ fontSize:12, color:"var(--text3)", marginBottom:18, lineHeight:1.6 }}>
+          Emails already sent stay as they are. The changes apply to the emails that are still waiting. Press <b>Continue</b> afterwards.
+        </div>
+
+        <Field label="Campaign name">
+          <input value={name} onChange={e => setName(e.target.value)} style={{ ...S.input, fontFamily:"var(--font-display)" }} onFocus={onFocus} onBlur={onBlur}/>
+        </Field>
+
+        <Field label="Sender">
+          <select value={senderGroupId} onChange={e => setSenderGroupId(e.target.value)} style={S.select} onFocus={onFocus} onBlur={onBlur}>
+            <option value="">Keep current — {currentSender}</option>
+            {sortGroups(senderGroups, "alpha").map(g => <option key={g.id} value={g.id}>Switch to group: {g.name} ({g.item_count} accounts)</option>)}
+          </select>
+          <div style={{ fontSize:11, color:"var(--text3)", marginTop:4 }}>
+            Sender groups send from random accounts, equally. Switching starts a fresh, equal split between the new group's accounts.
+          </div>
+        </Field>
+
+        <div style={{ marginBottom:16 }}>
+          <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:6 }}>
+            <label style={{ ...S.label, marginBottom:0 }}>Subject</label><Seg value={subjectMode} onChange={setSubjectMode}/>
+          </div>
+          {subjectMode === "single"
+            ? <input value={subject} onChange={e => setSubject(e.target.value)} placeholder="Subject..." style={{ ...S.input, fontFamily:"var(--font-display)" }} onFocus={onFocus} onBlur={onBlur}/>
+            : <select value={subjectGroupId} onChange={e => setSubjectGroupId(e.target.value)} style={S.select} onFocus={onFocus} onBlur={onBlur}>
+                <option value="">— Select a subject group —</option>
+                {sortGroups(subjectGroups, "alpha").map(g => <option key={g.id} value={g.id}>{g.name} ({g.item_count} subjects)</option>)}
+              </select>}
+        </div>
+
+        <div style={{ marginBottom:16 }}>
+          <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:6 }}>
+            <label style={{ ...S.label, marginBottom:0 }}>Message body</label><Seg value={bodyMode} onChange={setBodyMode}/>
+          </div>
+          {bodyMode === "single" ? (
+            <>
+              <textarea value={body} onChange={e => setBody(e.target.value)} placeholder="Message..." style={{ ...S.textarea, minHeight:150 }} onFocus={onFocus} onBlur={onBlur}/>
+              <label style={{ display:"flex", alignItems:"center", gap:8, cursor:"pointer", marginTop:8 }}>
+                <input type="checkbox" checked={isHtml} onChange={e => setIsHtml(e.target.checked)} style={{ accentColor:"var(--accent)" }}/>
+                <span style={{ fontSize:12, color:"var(--text2)" }}>Send as HTML</span>
+              </label>
+            </>
+          ) : (
+            <select value={bodyGroupId} onChange={e => setBodyGroupId(e.target.value)} style={S.select} onFocus={onFocus} onBlur={onBlur}>
+              <option value="">— Select a body group —</option>
+              {sortGroups(bodyGroups, "alpha").map(g => <option key={g.id} value={g.id}>{g.name} ({g.item_count} bodies)</option>)}
+            </select>
+          )}
+        </div>
+
+        {subjectMode === "group" && bodyMode === "group" && (
+          <label style={{ display:"flex", alignItems:"center", gap:8, cursor:"pointer", marginBottom:16 }}>
+            <input type="checkbox" checked={linkOn} onChange={e => setLinkOn(e.target.checked)} style={{ accentColor:"#8b5cf6" }}/>
+            <span style={{ fontSize:13, fontWeight:700, color:"#8b5cf6" }}>🔗 Link subject &amp; body by number</span>
+          </label>
+        )}
+
+        <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:12, marginBottom:6 }}>
+          <Field label="Min delay (seconds)"><input type="number" min="0" step="any" value={minDelay} onChange={e => setMinDelay(e.target.value)} style={S.input} onFocus={onFocus} onBlur={onBlur}/></Field>
+          <Field label="Max delay (seconds)"><input type="number" min="0" step="any" value={maxDelay} onChange={e => setMaxDelay(e.target.value)} style={S.input} onFocus={onFocus} onBlur={onBlur}/></Field>
+        </div>
+
+        <label style={{ display:"flex", alignItems:"center", gap:8, cursor:"pointer", marginBottom:18 }}>
+          <input type="checkbox" checked={unsubOn} onChange={e => setUnsubOn(e.target.checked)} style={{ accentColor:"var(--green)" }}/>
+          <span style={{ fontSize:12.5, color:"var(--text2)" }}>Include the unsubscribe link</span>
+        </label>
+
+        {err && <div style={{ padding:"10px 12px", background:"var(--red-dim)", color:"var(--red)", borderRadius:"var(--radius)", fontSize:12.5, marginBottom:14 }}>{err}</div>}
+        <div style={{ display:"flex", gap:10 }}>
+          <button onClick={save} disabled={saving} style={{ ...S.btnPrimary, flex:1 }}>
+            {saving ? <><Loader2 size={14} style={{ animation:"spin 1s linear infinite" }}/> Saving...</> : <><Save size={14}/> Save changes</>}
+          </button>
+          <button onClick={onClose} style={S.btnSecondary}>Cancel</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── FULL REPORT PAGE: every recipient, paged, searchable ─────────────────────
+const FULL_FILTERS = [["all","All"], ["delivered","Delivered"], ["opened","Opened"], ["bounced","Bounced"], ["failed","Not sent"], ["unknown","Unconfirmed"], ["pending","Not sent yet"], ["skipped","Skipped"]];
+
+function CampaignRecipientsPage({ authHeader }) {
+  const { id }   = useParams();
+  const navigate = useNavigate();
+  const [data, setData] = useState(null);
+  const [filter, setFilter] = useState("all");
+  const [search, setSearch] = useState("");
+  const [query, setQuery]   = useState("");
+  const [page, setPage]     = useState(1);
+  const [limit, setLimit]   = useState(100);
+  const [sort, setSort]     = useState("oldest");
+  const [error, setError]   = useState("");
+  const [busy, setBusy]     = useState(false);
+
+  const load = async () => {
+    try {
+      const url = `/api/campaigns/${id}/recipients?filter=${filter}&search=${encodeURIComponent(query)}&page=${page}&limit=${limit}&sort=${sort}`;
+      const d = await (await fetch(url, { headers: authHeader })).json();
+      if (d.ok) { setData(d); setError(""); } else setError(d.message || "Not found.");
+    } catch { setError("Failed to load."); }
+  };
+  const running = data && data.campaign.status === "running";
+  useEffect(() => { load(); if (!running) return; const t = setInterval(load, 5000); return () => clearInterval(t); }, [id, filter, query, page, limit, sort, running]);
+  useEffect(() => { const t = setTimeout(() => { setPage(1); setQuery(search.trim()); }, 300); return () => clearTimeout(t); }, [search]);
+
+  const pages = data ? Math.max(1, Math.ceil(data.total / data.limit)) : 1;
+  const from  = data && data.total > 0 ? (data.page - 1) * data.limit + 1 : 0;
+  const to    = data ? Math.min(data.page * data.limit, data.total) : 0;
+  const go = (p) => setPage(Math.min(Math.max(1, p), pages));
+  const chip = (active) => ({ ...S.chip, cursor:"pointer", border:"1px solid", padding:"4px 12px", background: active ? "var(--accent-dim)" : "transparent", borderColor: active ? "var(--accent)" : "var(--border2)", color: active ? "var(--accent)" : "var(--text3)" });
+
+  const download = async () => {
+    setBusy(true);
+    try { await downloadWithAuth(`/api/campaigns/${id}/report`, authHeader, `campaign-${id}-report.xlsx`); } catch (e) { setError(e.message); }
+    setBusy(false);
+  };
+
+  return (
+    <div style={{ flex:1, padding:"28px 32px", overflowY:"auto" }}>
+      <div style={{ display:"flex", alignItems:"center", gap:12, marginBottom:20, flexWrap:"wrap" }}>
+        <button onClick={() => navigate(`/campaigns/${id}`)} style={{ ...S.btnSecondary, width:"fit-content" }}><ArrowLeft size={13}/> Campaign</button>
+        <div style={{ fontWeight:800, fontSize:22, letterSpacing:"-0.5px", flex:1, minWidth:200 }}>
+          {data ? (data.campaign.name || `Campaign #${id}`) : "Full report"} <span style={{ fontWeight:500, fontSize:14, color:"var(--text3)" }}>— all recipients</span>
+        </div>
+        {data && <StatusBadge status={data.campaign.status}/>}
+        <button onClick={download} disabled={busy} style={S.btnPrimary}>
+          {busy ? <Loader2 size={14} style={{ animation:"spin 1s linear infinite" }}/> : <FileSpreadsheet size={15}/>} Download Excel report
+        </button>
+      </div>
+      {error && !data && <div style={{ color:"var(--red)", fontSize:13 }}>{error}</div>}
+
+      {data && (
+        <div style={{ ...S.card, padding:0, overflow:"hidden" }}>
+          <div style={{ padding:"14px 18px", borderBottom:"1px solid var(--border)", display:"flex", gap:10, alignItems:"center", flexWrap:"wrap" }}>
+            {FULL_FILTERS.map(([k, label]) => <button key={k} onClick={() => { setFilter(k); setPage(1); }} style={chip(filter === k)}>{label}</button>)}
+          </div>
+          <div style={{ padding:"12px 18px", borderBottom:"1px solid var(--border)", display:"flex", gap:12, alignItems:"center", flexWrap:"wrap" }}>
+            <div style={{ position:"relative", flex:1, minWidth:220 }}>
+              <Search size={14} color="var(--text3)" style={{ position:"absolute", left:12, top:12 }}/>
+              <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search email address..." style={{ ...S.input, paddingLeft:34 }} onFocus={onFocus} onBlur={onBlur}/>
+            </div>
+            <label style={{ display:"flex", alignItems:"center", gap:8, fontSize:12, color:"var(--text3)", fontWeight:600 }}>Order
+              <select value={sort} onChange={e => { setSort(e.target.value); setPage(1); }} style={{ ...S.select, width:"auto", padding:"8px 12px", fontSize:12 }}>
+                <option value="oldest">Send order</option><option value="latest">Newest first</option>
+              </select>
+            </label>
+            <label style={{ display:"flex", alignItems:"center", gap:8, fontSize:12, color:"var(--text3)", fontWeight:600 }}>Per page
+              <select value={limit} onChange={e => { setLimit(Number(e.target.value)); setPage(1); }} style={{ ...S.select, width:"auto", padding:"8px 12px", fontSize:12 }}>
+                {[50, 100, 200, 500].map(n => <option key={n} value={n}>{n}</option>)}
+              </select>
+            </label>
+            <span style={{ ...S.chip, background:"var(--surface2)", color:"var(--text2)" }}>{from}–{to} of {data.total.toLocaleString()}</span>
+          </div>
+
+          {data.rows.length === 0 ? (
+            <div style={{ padding:"48px 20px", textAlign:"center", color:"var(--text3)", fontSize:13 }}>Nothing matches.</div>
+          ) : (
+            <div style={{ overflowX:"auto" }}>
+              <table style={{ width:"100%", borderCollapse:"collapse", fontSize:12.5 }}>
+                <thead>
+                  <tr style={{ color:"var(--text3)", textAlign:"left", fontSize:11, textTransform:"uppercase", letterSpacing:"0.05em" }}>
+                    {["#","Email","Status","Sent from","Subject","Reason / error","Opens","Time"].map(h => <th key={h} style={{ padding:"10px 10px", whiteSpace:"nowrap" }}>{h}</th>)}
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.rows.map((r, i) => {
+                    const d = DELIVERY_UI[r.delivery] || DELIVERY_UI.unverified;
+                    const why = r.bounce_reason ? `${r.bounce_reason}${r.bounce_code ? ` (${r.bounce_code})` : ""}` : (r.error || "");
+                    return (
+                      <tr key={r.id} style={{ borderTop:"1px solid var(--border)" }}>
+                        <td style={{ padding:"8px 10px", color:"var(--text3)", fontFamily:"var(--font-mono)" }}>{(data.page - 1) * data.limit + i + 1}</td>
+                        <td style={{ padding:"8px 10px", fontFamily:"var(--font-mono)" }}>{r.email}</td>
+                        <td style={{ padding:"8px 10px", whiteSpace:"nowrap" }}><span style={{ ...S.chip, background:"var(--surface2)", color:d.color }}>{d.icon} {d.label}</span></td>
+                        <td style={{ padding:"8px 10px", color:"var(--text3)", fontFamily:"var(--font-mono)" }}>{r.from_addr || ""}</td>
+                        <td style={{ padding:"8px 10px", color:"var(--text2)", maxWidth:220, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }} title={r.subject || ""}>{r.subject || ""}{r.link_no != null ? `  🔗#${r.link_no}` : ""}</td>
+                        <td style={{ padding:"8px 10px", color:"var(--red)", maxWidth:260, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }} title={r.bounce_detail || why}>{why}</td>
+                        <td style={{ padding:"8px 10px", color:"var(--green)" }}>{r.open_count > 0 ? `👁 ×${r.open_count}` : ""}</td>
+                        <td style={{ padding:"8px 10px", color:"var(--text3)", whiteSpace:"nowrap" }}>{r.sent_at ? new Date(r.sent_at).toLocaleString() : ""}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <div style={{ padding:"12px 18px", borderTop:"1px solid var(--border)", display:"flex", alignItems:"center", gap:8, justifyContent:"flex-end", flexWrap:"wrap" }}>
+            <button disabled={data.page <= 1} onClick={() => go(1)} style={{ ...S.btnSecondary, padding:"5px 10px", opacity: data.page <= 1 ? 0.4 : 1 }}>« First</button>
+            <button disabled={data.page <= 1} onClick={() => go(data.page - 1)} style={{ ...S.btnSecondary, padding:"5px 12px", opacity: data.page <= 1 ? 0.4 : 1 }}>‹ Prev</button>
+            <span style={{ fontSize:12, color:"var(--text3)", display:"flex", alignItems:"center", gap:6 }}>Page
+              <input type="number" min="1" max={pages} value={data.page} onChange={e => go(parseInt(e.target.value, 10) || 1)} style={{ ...S.input, width:70, padding:"5px 8px", textAlign:"center" }}/> of {pages}
+            </span>
+            <button disabled={data.page >= pages} onClick={() => go(data.page + 1)} style={{ ...S.btnSecondary, padding:"5px 12px", opacity: data.page >= pages ? 0.4 : 1 }}>Next ›</button>
+            <button disabled={data.page >= pages} onClick={() => go(pages)} style={{ ...S.btnSecondary, padding:"5px 10px", opacity: data.page >= pages ? 0.4 : 1 }}>Last »</button>
+          </div>
+        </div>
       )}
     </div>
   );
@@ -2561,7 +3036,9 @@ function SettingsPage({ authHeader }) {
           </div>
           <Toggle on={form.alert_enabled} onChange={v => set("alert_enabled", v)} label="Email me when a campaign is auto-paused"
             hint="Sent from one of the campaign's own SMTP accounts (or ALERT_SMTP_* server settings, if configured)."/>
-          <Field label="Send alerts to">
+          <Toggle on={form.completion_enabled !== false} onChange={v => set("completion_enabled", v)} label="Email me when a campaign finishes"
+            hint="A short summary with the full Excel report attached, sent when every email in a campaign has been processed."/>
+          <Field label="Send alerts & reports to">
             <input value={form.alert_to} onChange={e => set("alert_to", e.target.value)} placeholder={`${accountEmail} (your account email)`} style={S.input} onFocus={onFocus} onBlur={onBlur}/>
           </Field>
           <Field label="Subject">
@@ -3257,7 +3734,7 @@ function MainApp({ user, token, onLogout }) {
         <div style={{ display:"flex", alignItems:"center", gap:10, fontWeight:800, fontSize:20, letterSpacing:"-0.5px" }}>
           <div style={{ width:32, height:32, background:"var(--accent)", borderRadius:8, display:"flex", alignItems:"center", justifyContent:"center", color:"var(--bg)" }}><Zap size={17}/></div>
           MailBlast
-          <span style={{ fontSize:10, fontFamily:"var(--font-mono)", padding:"2px 7px", background:"var(--accent-dim)", color:"var(--accent)", borderRadius:100, border:"1px solid rgba(0,229,255,0.3)", marginLeft:4 }}>v5</span>
+          <span style={{ fontSize:10, fontFamily:"var(--font-mono)", padding:"2px 7px", background:"var(--accent-dim)", color:"var(--accent)", borderRadius:100, border:"1px solid rgba(0,229,255,0.3)", marginLeft:4 }}>v7</span>
         </div>
         <div style={{ display:"flex", gap:2, flexWrap:"wrap", justifyContent:"center", flex:1, margin:"0 16px" }}>
           {NAV.map(n => (
@@ -3282,6 +3759,7 @@ function MainApp({ user, token, onLogout }) {
         <Route path="/compose"          element={<ComposePage authHeader={authHeader}/>}/>
         <Route path="/campaigns"        element={<CampaignsPage authHeader={authHeader}/>}/>
         <Route path="/campaigns/:id"    element={<CampaignDetailPage authHeader={authHeader}/>}/>
+        <Route path="/campaigns/:id/recipients" element={<CampaignRecipientsPage authHeader={authHeader}/>}/>
         <Route path="/subject-groups"   element={<SubjectGroupsPage authHeader={authHeader}/>}/>
         <Route path="/body-groups"      element={<BodyGroupsPage authHeader={authHeader}/>}/>
         <Route path="/unsubscribed"     element={<UnsubscribesPage authHeader={authHeader}/>}/>

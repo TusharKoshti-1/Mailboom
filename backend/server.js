@@ -18,6 +18,7 @@ const bounceGuard      = require("./bounceGuard");
 const campaignReport   = require("./campaignReport");
 const sesEvents        = require("./sesEvents");
 const unsub            = require("./unsubscribe");
+const { classifySendError } = require("./mailUtils");
 const { MAX_GROUP_ITEMS, DEFAULT_SETTINGS, deriveImapHost } = require("./mailUtils");
 
 // Where campaign attachments are persisted so the background worker can read
@@ -94,7 +95,7 @@ function pickRandom(arr) {
 
 // ─── Health ───────────────────────────────────────────────────────────────────
 app.get("/api/health", (req, res) => {
-  res.json({ status: "ok", version: "6.0.0", timestamp: new Date().toISOString() });
+  res.json({ status: "ok", version: "7.0.0", timestamp: new Date().toISOString() });
 });
 
 // ─── TRACKING PIXEL (public, no auth) ─────────────────────────────────────────
@@ -456,6 +457,41 @@ app.post("/api/sender-groups/:id/accounts", authMiddleware, async (req, res) => 
   }
 });
 
+// ─── SENDER GROUPS: Edit account (name, From address, host, login...) ─────────
+// A blank password keeps the saved one. SMTP is re-verified only when a
+// connection detail (host / port / login / password) actually changes, so
+// renaming the display name or From address never needs a live connection.
+app.put("/api/sender-groups/:id/accounts/:accountId", authMiddleware, async (req, res) => {
+  try {
+    const cur = await pool.query(
+      "SELECT sa.* FROM sender_accounts sa JOIN sender_groups sg ON sg.id = sa.group_id WHERE sa.id=$1 AND sa.group_id=$2 AND sg.user_id=$3",
+      [req.params.accountId, req.params.id, req.user.id]);
+    const a = cur.rows[0];
+    if (!a) return res.json({ ok: false, message: "Account not found." });
+
+    const b = req.body || {};
+    const host = String(b.host !== undefined ? b.host : a.host).trim();
+    const port = parseInt(b.port !== undefined ? b.port : a.port, 10) || 587;
+    const username = String(b.username !== undefined ? b.username : a.username).trim();
+    const password = b.password ? String(b.password) : a.password;
+    if (!host || !username) return res.json({ ok: false, message: "Host and username are required." });
+    const fe = cleanFromEmail(b.fromEmail !== undefined ? b.fromEmail : a.from_email);
+    if (fe.error) return res.json({ ok: false, message: fe.error });
+    const fromName = b.fromName !== undefined ? String(b.fromName) : (a.from_name || "");
+    const imapHost = b.imapHost !== undefined ? ((String(b.imapHost).trim()) || null) : a.imap_host;
+
+    const connectionChanged = host !== a.host || port !== a.port || username !== a.username || password !== a.password;
+    if (connectionChanged) {
+      try { await createTransporter({ host, port, username, password }).verify(); }
+      catch (err) { return res.json({ ok: false, message: `SMTP verification failed: ${err.message}` }); }
+    }
+    await pool.query(
+      "UPDATE sender_accounts SET host=$1, port=$2, username=$3, password=$4, from_name=$5, imap_host=$6, from_email=$7 WHERE id=$8",
+      [host, port, username, password, fromName, imapHost, fe.value, a.id]);
+    res.json({ ok: true, message: connectionChanged ? "Account updated and verified." : "Account updated." });
+  } catch (err) { res.json({ ok: false, message: err.message }); }
+});
+
 // ─── SENDER GROUPS: Remove account ───────────────────────────────────────────
 app.delete("/api/sender-groups/:id/accounts/:accountId", authMiddleware, async (req, res) => {
   try {
@@ -483,9 +519,86 @@ app.post("/api/sender-groups/:id/accounts/:accountId/test", authMiddleware, asyn
   }
 });
 
+// Linked subject + body: returns an error message, or null when the pair is usable.
+async function checkLinkedGroups(userId, subjectGroupId, bodyGroupId) {
+  if (!subjectGroupId || !bodyGroupId) return "Linked mode needs a Subject group AND a Body group.";
+  const own = await pool.query(
+    `SELECT (SELECT COUNT(*) FROM subject_groups WHERE id=$1 AND user_id=$3)::int AS s, (SELECT COUNT(*) FROM body_groups WHERE id=$2 AND user_id=$3)::int AS b`,
+    [subjectGroupId, bodyGroupId, userId]);
+  if (!own.rows[0].s || !own.rows[0].b) return "Subject or body group not found.";
+  const m = await pool.query(
+    `SELECT DISTINCT s.link_no FROM subject_items s JOIN body_items b ON b.link_no = s.link_no
+      WHERE s.group_id=$1 AND b.group_id=$2 AND s.link_no IS NOT NULL ORDER BY 1`, [subjectGroupId, bodyGroupId]);
+  if (m.rows.length === 0) return "Linked mode: no number is used in BOTH groups. Give a subject and a body the same Link # first.";
+  return null;
+}
+
+// ─── SEND ONE EMAIL (no campaign) — handy for testing a sender / subject / body ─
+// Same settings fields as a campaign, but it sends immediately to exactly one
+// address and answers with the real result. It still appears under Tracking.
+app.post("/api/send-single", authMiddleware, upload.array("attachments", 10), async (req, res) => {
+  try {
+    const b = req.body || {};
+    const list = parseRecipients(String(b.to || ""));
+    if (list.length !== 1 || !EMAIL_RE.test(list[0]))
+      return res.json({ ok: false, message: list.length > 1 ? "Single email needs exactly ONE address in the To box." : "Enter one valid email address in the To box." });
+    const email = list[0];
+
+    if (!b.subjectGroupId && !String(b.subject || "").trim()) return res.json({ ok: false, message: "Subject is required." });
+    if (!b.bodyGroupId && !String(b.body || "").trim())       return res.json({ ok: false, message: "Message body is required." });
+    if (!b.senderGroupId && (!b.smtpHost || !b.smtpUser || !b.smtpPass))
+      return res.json({ ok: false, message: "SMTP credentials are required, or select a Sender Group." });
+    for (const [id, tbl, itm, label] of [[b.subjectGroupId, "subject_groups", "subject_items", "Subject"], [b.bodyGroupId, "body_groups", "body_items", "Body"],
+                                         [b.senderGroupId, "sender_groups", "sender_accounts", "Sender"], [b.attachmentGroupId, "attachment_groups", "attachment_items", "Attachment"]]) {
+      if (!id) continue;
+      const ok = await pool.query(`SELECT 1 FROM ${itm} i JOIN ${tbl} g ON g.id=i.group_id WHERE i.group_id=$1 AND g.user_id=$2 LIMIT 1`, [id, req.user.id]);
+      if (ok.rows.length === 0) return res.json({ ok: false, message: `${label} group is empty or not found.` });
+    }
+    const linked = b.linkMode === true || b.linkMode === "true";
+    if (linked) { const lerr = await checkLinkedGroups(req.user.id, b.subjectGroupId, b.bodyGroupId); if (lerr) return res.json({ ok: false, message: lerr }); }
+    const fe = cleanFromEmail(b.fromEmail);
+    if (fe.error) return res.json({ ok: false, message: fe.error });
+
+    // The suppression list always wins.
+    if (await unsub.isUnsubscribed(req.user.id, email))
+      return res.json({ ok: false, message: `${email} is on your Unsubscribed list, so it was not emailed. Remove it from that list first if you really want to send.` });
+
+    const c = {
+      user_id: req.user.id, base_url: publicBaseUrl(req), unsubscribe_enabled: !(b.unsubscribe === false || b.unsubscribe === "false"),
+      subject: b.subject || "", body: b.body || "", is_html: b.isHtml === true || b.isHtml === "true",
+      subject_group_id: b.subjectGroupId || null, body_group_id: b.bodyGroupId || null, sender_group_id: b.senderGroupId || null,
+      attachment_group_id: b.attachmentGroupId || null, link_mode: linked, attachments: [],
+    };
+    const pools = await campaignRunner.loadPools(c);
+    if (pools.error) return res.json({ ok: false, message: pools.error });
+    pools.mailAttachments = (req.files || []).map(f => ({ filename: f.originalname, content: f.buffer, contentType: f.mimetype }));
+
+    const sender = pools.senderAccounts
+      ? campaignRunner.pickSender(pools.senderAccounts, new Map())
+      : { host: b.smtpHost, port: b.smtpPort, username: b.smtpUser, password: b.smtpPass, from_name: b.fromName || "", from_email: fe.value };
+
+    const trackingId = crypto.randomUUID();
+    const built = campaignRunner.composeEmail(c, pools, email, sender, trackingId, 0);
+    const t = campaignRunner.createTransporter(sender, { connectionTimeout: 20000, greetingTimeout: 20000, socketTimeout: 60000 });
+    try {
+      const info = await t.sendMail(built.mailOptions);
+      try {
+        await pool.query("INSERT INTO sent_emails (user_id, tracking_id, recipient, subject, from_addr) VALUES ($1,$2,$3,$4,$5)",
+          [req.user.id, trackingId, email, built.emailSubject, built.fromAddr]);
+      } catch (e) { console.error("sent_emails insert failed:", e.message); }
+      console.log(`✅ [single] ${built.fromAddr} → ${email}`);
+      res.json({ ok: true, message: `Sent to ${email} from ${built.fromAddr}.`,
+        details: { from: built.fromAddr, to: email, subject: built.emailSubject, linkNo: built.linkNo, response: String((info && info.response) || "").slice(0, 200) } });
+    } catch (err) {
+      const bn = classifySendError(err);
+      res.json({ ok: false, message: bn ? `Rejected: ${bn.reason} — ${bn.response}` : `Could not send: ${err.message}` });
+    } finally { try { t.close(); } catch {} }
+  } catch (err) { res.json({ ok: false, message: err.message }); }
+});
+
 // ─── CAMPAIGNS: Create & start (runs in the background) ───────────────────────
 app.post("/api/campaigns", authMiddleware, upload.array("attachments", 10), async (req, res) => {
-  const { smtpHost, smtpPort, smtpUser, smtpPass, fromName, to, subject, body, isHtml, minDelay, maxDelay, senderGroupId, subjectGroupId, bodyGroupId, attachmentGroupId, name, imapHost, fromEmail, unsubscribe } = req.body;
+  const { smtpHost, smtpPort, smtpUser, smtpPass, fromName, to, subject, body, isHtml, minDelay, maxDelay, senderGroupId, subjectGroupId, bodyGroupId, attachmentGroupId, name, imapHost, fromEmail, unsubscribe, linkMode } = req.body;
 
   if (!to) return res.json({ ok: false, message: "Recipient (To) is required." });
 
@@ -503,6 +616,12 @@ app.post("/api/campaigns", authMiddleware, upload.array("attachments", 10), asyn
     if (bi.rows.length === 0) return res.json({ ok: false, message: "Body group has no bodies. Add bodies first." });
   } else if (!body) {
     return res.json({ ok: false, message: "Message body is required." });
+  }
+
+  const linked = linkMode === true || linkMode === "true";
+  if (linked) {
+    const lerr = await checkLinkedGroups(req.user.id, subjectGroupId, bodyGroupId);
+    if (lerr) return res.json({ ok: false, message: lerr });
   }
 
   // Sender — group or single SMTP
@@ -549,8 +668,8 @@ app.post("/api/campaigns", authMiddleware, upload.array("attachments", 10), asyn
     const ins = await pool.query(
       `INSERT INTO campaigns
          (user_id, name, status, total, subject, body, is_html, subject_group_id, body_group_id, sender_group_id,
-          smtp_host, smtp_port, smtp_user, smtp_pass, from_name, min_delay, max_delay, base_url, attachment_group_id, imap_host, from_email, unsubscribe_enabled)
-       VALUES ($1,$2,'running',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21) RETURNING id`,
+          smtp_host, smtp_port, smtp_user, smtp_pass, from_name, min_delay, max_delay, base_url, attachment_group_id, imap_host, from_email, unsubscribe_enabled, link_mode)
+       VALUES ($1,$2,'running',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) RETURNING id`,
       [req.user.id, campaignName, recipients.length,
        subjectGroupId ? null : subject, bodyGroupId ? null : body, useHtml,
        subjectGroupId || null, bodyGroupId || null, senderGroupId || null,
@@ -558,7 +677,7 @@ app.post("/api/campaigns", authMiddleware, upload.array("attachments", 10), asyn
        senderGroupId ? null : smtpUser, senderGroupId ? null : smtpPass, senderGroupId ? null : (fromName || ""),
        minS, maxS, baseUrl, attachmentGroupId || null,
        senderGroupId ? null : ((imapHost || "").trim() || null),
-       senderGroupId ? null : campaignFrom.value, unsubOn]
+       senderGroupId ? null : campaignFrom.value, unsubOn, linked]
     );
     const campaignId = ins.rows[0].id;
 
@@ -628,25 +747,110 @@ app.get("/api/campaigns", authMiddleware, async (req, res) => {
 app.get("/api/campaigns/:id", authMiddleware, async (req, res) => {
   try {
     const c = await pool.query(
-      `SELECT id, name, status, total, sent_count, failed_count, is_html, min_delay, max_delay, created_at, finished_at,
-              paused_by, pause_reason, bounce_alert_sent_at, bounce_alert_error, unsubscribe_enabled
-       FROM campaigns WHERE id=$1 AND user_id=$2`,
+      `SELECT c.id, c.name, c.status, c.total, c.sent_count, c.failed_count, c.is_html, c.min_delay, c.max_delay, c.created_at, c.finished_at,
+              c.paused_by, c.pause_reason, c.bounce_alert_sent_at, c.bounce_alert_error, c.unsubscribe_enabled,
+              c.completion_notice_sent_at, c.completion_notice_error,
+              c.subject, c.body, c.subject_group_id, c.body_group_id, c.sender_group_id, c.link_mode, c.smtp_user, c.from_email,
+              (SELECT name FROM subject_groups WHERE id=c.subject_group_id) AS subject_group_name,
+              (SELECT name FROM body_groups WHERE id=c.body_group_id)       AS body_group_name,
+              (SELECT name FROM sender_groups WHERE id=c.sender_group_id)   AS sender_group_name
+       FROM campaigns c WHERE c.id=$1 AND c.user_id=$2`,
       [req.params.id, req.user.id]
     );
     if (c.rows.length === 0) return res.json({ ok: false, message: "Campaign not found." });
-    const [stats, monitoring, recent, settings] = await Promise.all([
+    const [stats, monitoring, recent, settings, per] = await Promise.all([
       campaignReport.getStats(req.params.id),
       campaignReport.getMonitoring(c.rows[0]),
       campaignReport.listRecipients(req.params.id, req.query.filter || "all", req.query.limit || 100),
       bounceGuard.getUserSettings(req.user.id),
+      pool.query(`SELECT lower(from_addr) AS sender, COUNT(*)::int AS n FROM campaign_recipients
+                   WHERE campaign_id=$1 AND status IN ('sent','failed') AND from_addr IS NOT NULL GROUP BY 1 ORDER BY 1`, [req.params.id]),
     ]);
     res.json({
       ok: true, campaign: c.rows[0], stats, monitoring, recent: recent.filter(r => r.status !== "pending" || req.query.filter === "pending"),
+      senders: per.rows,
       rule: { enabled: settings.bounce_pause_enabled, threshold: settings.bounce_threshold, mode: settings.bounce_mode },
     });
   } catch (err) {
     res.json({ ok: false, message: err.message });
   }
+});
+
+// ─── CAMPAIGNS: ALL recipients, paged + searchable (full report page) ─────────
+app.get("/api/campaigns/:id/recipients", authMiddleware, async (req, res) => {
+  try {
+    const c = await pool.query("SELECT id, name, status, total FROM campaigns WHERE id=$1 AND user_id=$2", [req.params.id, req.user.id]);
+    if (c.rows.length === 0) return res.json({ ok: false, message: "Campaign not found." });
+    const r = await campaignReport.pageRecipients(req.params.id, {
+      filter: req.query.filter || "all", search: req.query.search || "", page: req.query.page, limit: req.query.limit, sort: req.query.sort });
+    res.json({ ok: true, campaign: c.rows[0], ...r });
+  } catch (err) { res.json({ ok: false, message: err.message }); }
+});
+
+// ─── CAMPAIGNS: Edit a stopped / paused campaign, then continue it ────────────
+app.put("/api/campaigns/:id", authMiddleware, async (req, res) => {
+  try {
+    const cRes = await pool.query("SELECT * FROM campaigns WHERE id=$1 AND user_id=$2", [req.params.id, req.user.id]);
+    const c = cRes.rows[0];
+    if (!c) return res.json({ ok: false, message: "Campaign not found." });
+    if (!["stopped", "paused"].includes(c.status))
+      return res.json({ ok: false, message: "Stop or pause the campaign first, then edit it." });
+
+    const b = req.body || {};
+    const sets = [], vals = [];
+    const put = (col, v) => { vals.push(v); sets.push(`${col}=$${vals.length}`); };
+
+    if (b.name !== undefined && String(b.name).trim()) put("name", String(b.name).trim().slice(0, 160));
+
+    // Subject
+    let subjectGroupId = c.subject_group_id, bodyGroupId = c.body_group_id;
+    if (b.subjectMode === "group") {
+      const ok = await pool.query("SELECT 1 FROM subject_items si JOIN subject_groups sg ON sg.id=si.group_id WHERE si.group_id=$1 AND sg.user_id=$2 LIMIT 1", [b.subjectGroupId, req.user.id]);
+      if (ok.rows.length === 0) return res.json({ ok: false, message: "Choose a subject group that has at least one subject." });
+      subjectGroupId = Number(b.subjectGroupId); put("subject_group_id", subjectGroupId); put("subject", null);
+    } else if (b.subjectMode === "single") {
+      if (!String(b.subject || "").trim()) return res.json({ ok: false, message: "Subject is required." });
+      subjectGroupId = null; put("subject_group_id", null); put("subject", String(b.subject));
+    }
+    // Body
+    if (b.bodyMode === "group") {
+      const ok = await pool.query("SELECT 1 FROM body_items bi JOIN body_groups bg ON bg.id=bi.group_id WHERE bi.group_id=$1 AND bg.user_id=$2 LIMIT 1", [b.bodyGroupId, req.user.id]);
+      if (ok.rows.length === 0) return res.json({ ok: false, message: "Choose a body group that has at least one body." });
+      bodyGroupId = Number(b.bodyGroupId); put("body_group_id", bodyGroupId); put("body", null);
+    } else if (b.bodyMode === "single") {
+      if (!String(b.body || "").trim()) return res.json({ ok: false, message: "Message body is required." });
+      bodyGroupId = null; put("body_group_id", null); put("body", String(b.body));
+      put("is_html", b.isHtml === true || b.isHtml === "true");
+    }
+    // Sender group (leave empty to keep the current sender)
+    if (b.senderGroupId) {
+      const ok = await pool.query("SELECT 1 FROM sender_accounts sa JOIN sender_groups sg ON sg.id=sa.group_id WHERE sa.group_id=$1 AND sg.user_id=$2 LIMIT 1", [b.senderGroupId, req.user.id]);
+      if (ok.rows.length === 0) return res.json({ ok: false, message: "That sender group has no accounts." });
+      put("sender_group_id", Number(b.senderGroupId));
+      put("smtp_host", null); put("smtp_port", null); put("smtp_user", null); put("smtp_pass", null); put("from_name", null); put("from_email", null); put("imap_host", null);
+    }
+    // Delays
+    if (b.minDelay !== undefined || b.maxDelay !== undefined) {
+      const lo = parseFloat(b.minDelay), hi = parseFloat(b.maxDelay);
+      if (isNaN(lo) || isNaN(hi) || lo < 0 || hi < 0) return res.json({ ok: false, message: "Enter valid delay times (seconds)." });
+      put("min_delay", Math.min(lo, hi)); put("max_delay", Math.max(lo, hi));
+    }
+    if (b.unsubscribe !== undefined) put("unsubscribe_enabled", !(b.unsubscribe === false || b.unsubscribe === "false"));
+    // Linked subject/body
+    if (b.linkMode !== undefined) {
+      const linked = b.linkMode === true || b.linkMode === "true";
+      if (linked) { const lerr = await checkLinkedGroups(req.user.id, subjectGroupId, bodyGroupId); if (lerr) return res.json({ ok: false, message: lerr }); }
+      put("link_mode", linked);
+    } else if (c.link_mode && (b.subjectMode || b.bodyMode)) {
+      const lerr = await checkLinkedGroups(req.user.id, subjectGroupId, bodyGroupId);
+      if (lerr) return res.json({ ok: false, message: lerr + " (or turn linking off)." });
+    }
+
+    if (sets.length === 0) return res.json({ ok: true, message: "Nothing to change." });
+    vals.push(c.id);
+    await pool.query(`UPDATE campaigns SET ${sets.join(", ")} WHERE id=$${vals.length}`, vals);
+    res.json({ ok: true, message: "Campaign updated. Press Continue to send the remaining emails with the new settings." });
+  } catch (err) { res.json({ ok: false, message: err.message }); }
 });
 
 // ─── CAMPAIGNS: Download report (.xlsx) ───────────────────────────────────────
@@ -690,13 +894,22 @@ app.post("/api/campaigns/:id/pause", authMiddleware, async (req, res) => {
   }
 });
 
-// ─── CAMPAIGNS: Resume ────────────────────────────────────────────────────────
+// ─── CAMPAIGNS: Resume (paused) / Continue (stopped) ──────────────────────────
 app.post("/api/campaigns/:id/resume", authMiddleware, async (req, res) => {
   try {
-    const r = await pool.query("UPDATE campaigns SET status='running', paused_by=NULL, pause_reason=NULL, bounce_reset_at=NOW(), bounce_alert_error=NULL WHERE id=$1 AND user_id=$2 AND status='paused' RETURNING id", [req.params.id, req.user.id]);
-    if (r.rows.length === 0) return res.json({ ok: false, message: "Campaign is not paused." });
+    const cur = await pool.query("SELECT status FROM campaigns WHERE id=$1 AND user_id=$2", [req.params.id, req.user.id]);
+    if (cur.rows.length === 0) return res.json({ ok: false, message: "Campaign not found." });
+    if (cur.rows[0].status === "stopped") {
+      const pend = await pool.query("SELECT COUNT(*)::int AS n FROM campaign_recipients WHERE campaign_id=$1 AND status='pending'", [req.params.id]);
+      if (pend.rows[0].n === 0) return res.json({ ok: false, message: "Nothing left to send — every recipient was already processed." });
+    }
+    const r = await pool.query(
+      `UPDATE campaigns SET status='running', finished_at=NULL, paused_by=NULL, pause_reason=NULL, bounce_reset_at=NOW(),
+              bounce_alert_error=NULL, completion_notice_sent_at=NULL, completion_notice_error=NULL
+        WHERE id=$1 AND user_id=$2 AND status IN ('paused','stopped') RETURNING id`, [req.params.id, req.user.id]);
+    if (r.rows.length === 0) return res.json({ ok: false, message: "Campaign is not paused or stopped." });
     campaignRunner.startCampaign(req.params.id);
-    res.json({ ok: true, message: "Campaign resumed." });
+    res.json({ ok: true, message: "Campaign continued." });
   } catch (err) {
     res.json({ ok: false, message: err.message });
   }
@@ -782,10 +995,20 @@ app.delete("/api/subject-groups/:id", authMiddleware, async (req, res) => {
   }
 });
 
+// Link # (optional integer 1–9999). '' / null → no link. Returns { value } or { error }.
+function cleanLinkNo(v) {
+  if (v === undefined || v === null || String(v).trim() === "") return { value: null };
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 1 || n > 9999) return { error: "Link # must be a whole number from 1 to 9999." };
+  return { value: n };
+}
+
 // ─── SUBJECT ITEMS: Add ───────────────────────────────────────────────────────
 app.post("/api/subject-groups/:id/items", authMiddleware, async (req, res) => {
   const { subject } = req.body;
   if (!subject || !subject.trim()) return res.json({ ok: false, message: "Subject is required." });
+  const ln = cleanLinkNo(req.body.linkNo);
+  if (ln.error) return res.json({ ok: false, message: ln.error });
   const g = await pool.query("SELECT id FROM subject_groups WHERE id=$1 AND user_id=$2", [req.params.id, req.user.id]);
   if (g.rows.length === 0) return res.json({ ok: false, message: "Subject group not found." });
   try {
@@ -793,8 +1016,8 @@ app.post("/api/subject-groups/:id/items", authMiddleware, async (req, res) => {
     if (parseInt(count.rows[0].count) >= MAX_GROUP_ITEMS)
       return res.json({ ok: false, message: `Maximum ${MAX_GROUP_ITEMS} subjects per group.` });
     const result = await pool.query(
-      "INSERT INTO subject_items (group_id, subject, sort_order) VALUES ($1,$2,$3) RETURNING *",
-      [req.params.id, subject.trim(), parseInt(count.rows[0].count)]
+      "INSERT INTO subject_items (group_id, subject, sort_order, link_no) VALUES ($1,$2,$3,$4) RETURNING *",
+      [req.params.id, subject.trim(), parseInt(count.rows[0].count), ln.value]
     );
     res.json({ ok: true, item: result.rows[0], message: "Subject added." });
   } catch (err) {
@@ -806,10 +1029,12 @@ app.post("/api/subject-groups/:id/items", authMiddleware, async (req, res) => {
 app.put("/api/subject-groups/:id/items/:itemId", authMiddleware, async (req, res) => {
   const { subject } = req.body;
   if (!subject || !subject.trim()) return res.json({ ok: false, message: "Subject is required." });
+  const ln = cleanLinkNo(req.body.linkNo);
+  if (ln.error) return res.json({ ok: false, message: ln.error });
   try {
     await pool.query(
-      "UPDATE subject_items SET subject=$1 WHERE id=$2 AND group_id=$3",
-      [subject.trim(), req.params.itemId, req.params.id]
+      "UPDATE subject_items SET subject=$1, link_no=$2 WHERE id=$3 AND group_id IN (SELECT id FROM subject_groups WHERE id=$4 AND user_id=$5)",
+      [subject.trim(), ln.value, req.params.itemId, req.params.id, req.user.id]
     );
     res.json({ ok: true, message: "Subject updated." });
   } catch (err) {
@@ -820,7 +1045,7 @@ app.put("/api/subject-groups/:id/items/:itemId", authMiddleware, async (req, res
 // ─── SUBJECT ITEMS: Delete ────────────────────────────────────────────────────
 app.delete("/api/subject-groups/:id/items/:itemId", authMiddleware, async (req, res) => {
   try {
-    await pool.query("DELETE FROM subject_items WHERE id=$1 AND group_id=$2", [req.params.itemId, req.params.id]);
+    await pool.query("DELETE FROM subject_items WHERE id=$1 AND group_id IN (SELECT id FROM subject_groups WHERE id=$2 AND user_id=$3)", [req.params.itemId, req.params.id, req.user.id]);
     res.json({ ok: true, message: "Subject deleted." });
   } catch (err) {
     res.json({ ok: false, message: err.message });
@@ -884,6 +1109,8 @@ app.delete("/api/body-groups/:id", authMiddleware, async (req, res) => {
 app.post("/api/body-groups/:id/items", authMiddleware, async (req, res) => {
   const { body, isHtml } = req.body;
   if (!body || !body.trim()) return res.json({ ok: false, message: "Body is required." });
+  const ln = cleanLinkNo(req.body.linkNo);
+  if (ln.error) return res.json({ ok: false, message: ln.error });
   const g = await pool.query("SELECT id FROM body_groups WHERE id=$1 AND user_id=$2", [req.params.id, req.user.id]);
   if (g.rows.length === 0) return res.json({ ok: false, message: "Body group not found." });
   try {
@@ -891,8 +1118,8 @@ app.post("/api/body-groups/:id/items", authMiddleware, async (req, res) => {
     if (parseInt(count.rows[0].count) >= MAX_GROUP_ITEMS)
       return res.json({ ok: false, message: `Maximum ${MAX_GROUP_ITEMS} bodies per group.` });
     const result = await pool.query(
-      "INSERT INTO body_items (group_id, body, is_html, sort_order) VALUES ($1,$2,$3,$4) RETURNING *",
-      [req.params.id, body, isHtml === true || isHtml === "true", parseInt(count.rows[0].count)]
+      "INSERT INTO body_items (group_id, body, is_html, sort_order, link_no) VALUES ($1,$2,$3,$4,$5) RETURNING *",
+      [req.params.id, body, isHtml === true || isHtml === "true", parseInt(count.rows[0].count), ln.value]
     );
     res.json({ ok: true, item: result.rows[0], message: "Body added." });
   } catch (err) {
@@ -904,10 +1131,12 @@ app.post("/api/body-groups/:id/items", authMiddleware, async (req, res) => {
 app.put("/api/body-groups/:id/items/:itemId", authMiddleware, async (req, res) => {
   const { body, isHtml } = req.body;
   if (!body || !body.trim()) return res.json({ ok: false, message: "Body is required." });
+  const ln = cleanLinkNo(req.body.linkNo);
+  if (ln.error) return res.json({ ok: false, message: ln.error });
   try {
     await pool.query(
-      "UPDATE body_items SET body=$1, is_html=$2 WHERE id=$3 AND group_id=$4",
-      [body, isHtml === true || isHtml === "true", req.params.itemId, req.params.id]
+      "UPDATE body_items SET body=$1, is_html=$2, link_no=$3 WHERE id=$4 AND group_id IN (SELECT id FROM body_groups WHERE id=$5 AND user_id=$6)",
+      [body, isHtml === true || isHtml === "true", ln.value, req.params.itemId, req.params.id, req.user.id]
     );
     res.json({ ok: true, message: "Body updated." });
   } catch (err) {
@@ -918,12 +1147,38 @@ app.put("/api/body-groups/:id/items/:itemId", authMiddleware, async (req, res) =
 // ─── BODY ITEMS: Delete ───────────────────────────────────────────────────────
 app.delete("/api/body-groups/:id/items/:itemId", authMiddleware, async (req, res) => {
   try {
-    await pool.query("DELETE FROM body_items WHERE id=$1 AND group_id=$2", [req.params.itemId, req.params.id]);
+    await pool.query("DELETE FROM body_items WHERE id=$1 AND group_id IN (SELECT id FROM body_groups WHERE id=$2 AND user_id=$3)", [req.params.itemId, req.params.id, req.user.id]);
     res.json({ ok: true, message: "Body deleted." });
   } catch (err) {
     res.json({ ok: false, message: err.message });
   }
 });
+
+// ─── DUPLICATE a subject / body group (copy all items, then edit the copy) ────
+function registerDuplicate(base, groupTable, itemTable, cols, noun) {
+  app.post(`/api/${base}/:id/duplicate`, authMiddleware, async (req, res) => {
+    const client = await pool.connect();
+    try {
+      const g = await client.query(`SELECT * FROM ${groupTable} WHERE id=$1 AND user_id=$2`, [req.params.id, req.user.id]);
+      if (g.rows.length === 0) return res.json({ ok: false, message: `${noun} group not found.` });
+      const want = String((req.body || {}).name || "").trim();
+      const name = (want || `${g.rows[0].name} (copy)`).slice(0, 100);
+      await client.query("BEGIN");
+      const ng = await client.query(`INSERT INTO ${groupTable} (user_id, name, description) VALUES ($1,$2,$3) RETURNING *`, [req.user.id, name, g.rows[0].description || ""]);
+      await client.query(
+        `INSERT INTO ${itemTable} (group_id, ${cols}, sort_order) SELECT $1, ${cols}, sort_order FROM ${itemTable} WHERE group_id=$2 ORDER BY sort_order, id`,
+        [ng.rows[0].id, req.params.id]);
+      await client.query("COMMIT");
+      const cnt = await pool.query(`SELECT COUNT(*)::int AS n FROM ${itemTable} WHERE group_id=$1`, [ng.rows[0].id]);
+      res.json({ ok: true, group: { ...ng.rows[0], item_count: cnt.rows[0].n }, message: `Duplicated as "${name}" (${cnt.rows[0].n} items).` });
+    } catch (err) {
+      try { await client.query("ROLLBACK"); } catch {}
+      res.json({ ok: false, message: err.message });
+    } finally { client.release(); }
+  });
+}
+registerDuplicate("subject-groups", "subject_groups", "subject_items", "subject, link_no", "Subject");
+registerDuplicate("body-groups",    "body_groups",    "body_items",    "body, is_html, link_no", "Body");
 
 // ─── ATTACHMENT GROUPS: Create ────────────────────────────────────────────────
 app.post("/api/attachment-groups", authMiddleware, async (req, res) => {
@@ -1392,6 +1647,7 @@ function cleanSettings(b) {
     bounce_threshold: threshold,
     bounce_mode: ["domain", "sender", "both"].includes(b.bounce_mode) ? b.bounce_mode : DEFAULT_SETTINGS.bounce_mode,
     alert_enabled: b.alert_enabled === true || b.alert_enabled === "true",
+    completion_enabled: b.completion_enabled === undefined ? true : (b.completion_enabled === true || b.completion_enabled === "true"),
     alert_to: String(b.alert_to || "").trim(),
     alert_subject: String(b.alert_subject || "").trim() || DEFAULT_SETTINGS.alert_subject,
     alert_body: String(b.alert_body || "").trim() || DEFAULT_SETTINGS.alert_body,
@@ -1412,11 +1668,11 @@ app.put("/api/settings", authMiddleware, async (req, res) => {
     if (v.alert_to && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v.alert_to))
       return res.json({ ok: false, message: "Alert e-mail address is not valid." });
     await pool.query(
-      `INSERT INTO user_settings (user_id, bounce_pause_enabled, bounce_threshold, bounce_mode, alert_enabled, alert_to, alert_subject, alert_body, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW())
+      `INSERT INTO user_settings (user_id, bounce_pause_enabled, bounce_threshold, bounce_mode, alert_enabled, alert_to, alert_subject, alert_body, completion_enabled, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())
        ON CONFLICT (user_id) DO UPDATE SET bounce_pause_enabled=$2, bounce_threshold=$3, bounce_mode=$4, alert_enabled=$5,
-         alert_to=$6, alert_subject=$7, alert_body=$8, updated_at=NOW()`,
-      [req.user.id, v.bounce_pause_enabled, v.bounce_threshold, v.bounce_mode, v.alert_enabled, v.alert_to || null, v.alert_subject, v.alert_body]
+         alert_to=$6, alert_subject=$7, alert_body=$8, completion_enabled=$9, updated_at=NOW()`,
+      [req.user.id, v.bounce_pause_enabled, v.bounce_threshold, v.bounce_mode, v.alert_enabled, v.alert_to || null, v.alert_subject, v.alert_body, v.completion_enabled]
     );
     res.json({ ok: true, message: "Settings saved.", settings: v });
   } catch (err) { res.json({ ok: false, message: err.message }); }

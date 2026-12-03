@@ -126,3 +126,7 @@ WHERE s.user_id = 1;
 - `unsubscribes` (user_id, email, source link|one-click|manual|complaint, campaign_id, note) — unique per user + email.
 - `campaigns.unsubscribe_enabled`; `campaign_recipients.status` may now be `skipped` (unsubscribed).
 - `campaign_recipients.delivered_at`, `complained_at` — set by Amazon SES events.
+
+## v7 additions
+- `subject_items.link_no`, `body_items.link_no` — optional pairing number; `campaigns.link_mode`; `campaign_recipients.link_no` (pair used).
+- `campaigns.completion_notice_sent_at`, `completion_notice_error`; `user_settings.completion_enabled`.

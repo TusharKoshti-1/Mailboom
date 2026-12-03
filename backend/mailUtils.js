@@ -148,6 +148,7 @@ const DEFAULT_SETTINGS = {
   bounce_threshold: 3,
   bounce_mode: "both", // 'domain' | 'sender' | 'both'
   alert_enabled: true,
+  completion_enabled: true,
   alert_to: "",
   alert_subject: DEFAULT_ALERT_SUBJECT,
   alert_body: DEFAULT_ALERT_BODY,

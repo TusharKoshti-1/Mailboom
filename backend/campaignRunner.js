@@ -15,16 +15,130 @@ const controls = new Map();
 // Set of campaign ids that currently have a running loop (prevents duplicates).
 const active = new Set();
 
-function createTransporter({ host, port, username, password }) {
+function createTransporter({ host, port, username, password }, extra = {}) {
   const p = parseInt(port, 10) || 587;
   return nodemailer.createTransport({
     host, port: p, secure: p === 465,
     auth: { user: username, pass: password },
     tls:  { rejectUnauthorized: false },
+    ...extra,
   });
 }
 
 function pickRandom(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+
+function shuffle(arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+}
+
+// ── Sender selection: random, but perfectly fair ──────────────────────────────
+// Always picks (at random) among the accounts that have sent the FEWEST emails
+// so far. The order looks random, yet totals never differ by more than 1 at any
+// moment, so at the end every sender has sent the same number of emails
+// (or one more/less when the total doesn't divide evenly).
+const senderKey = (a) => String(a.from_email || a.username || "").trim().toLowerCase();
+
+function pickSender(accounts, counts) {
+  let min = Infinity;
+  for (const a of accounts) min = Math.min(min, counts.get(senderKey(a)) || 0);
+  return pickRandom(accounts.filter(a => (counts.get(senderKey(a)) || 0) === min));
+}
+
+// ── Linked subject + body (same link number = sent together) ──────────────────
+// Each recipient gets one link number; the subject and the body that carry that
+// number are used together. Numbers are dealt from a shuffled bag, so every pair
+// is used equally often, in random order.
+function buildLinked(subjectItems, bodyItems) {
+  const subj = new Map(), body = new Map();
+  for (const s of subjectItems) if (s.link_no != null) { if (!subj.has(s.link_no)) subj.set(s.link_no, []); subj.get(s.link_no).push(s); }
+  for (const b of bodyItems)    if (b.link_no != null) { if (!body.has(b.link_no)) body.set(b.link_no, []); body.get(b.link_no).push(b); }
+  const nums = [...subj.keys()].filter(n => body.has(n)).sort((a, b) => a - b);
+  let bag = [];
+  return { nums, subj, body, next() { if (bag.length === 0) bag = shuffle(nums); return bag.pop(); } };
+}
+
+// Loads everything a campaign (or a single email) needs to build messages.
+// Returns { error } instead of throwing when something is missing.
+async function loadPools(c) {
+  const out = { senderAccounts: null, subjectItems: null, bodyItems: null, linked: null, attachmentItems: null, mailAttachments: [] };
+  if (c.sender_group_id) {
+    const r = await pool.query("SELECT * FROM sender_accounts WHERE group_id=$1 ORDER BY id ASC", [c.sender_group_id]);
+    if (r.rows.length === 0) return { error: "Sender group has no accounts." };
+    out.senderAccounts = r.rows;
+  }
+  if (c.subject_group_id) {
+    const r = await pool.query("SELECT * FROM subject_items WHERE group_id=$1", [c.subject_group_id]);
+    if (r.rows.length === 0) return { error: "Subject group has no subjects." };
+    out.subjectItems = r.rows;
+  }
+  if (c.body_group_id) {
+    const r = await pool.query("SELECT * FROM body_items WHERE group_id=$1", [c.body_group_id]);
+    if (r.rows.length === 0) return { error: "Body group has no bodies." };
+    out.bodyItems = r.rows;
+  }
+  if (c.link_mode) {
+    if (!out.subjectItems || !out.bodyItems) return { error: "Linked mode needs both a Subject group and a Body group." };
+    out.linked = buildLinked(out.subjectItems, out.bodyItems);
+    if (out.linked.nums.length === 0) return { error: "Linked mode: no number is used in BOTH the subject group and the body group." };
+  }
+  const attachments = Array.isArray(c.attachments) ? c.attachments : [];
+  out.mailAttachments = attachments.map(a => ({ filename: a.filename, path: a.path, contentType: a.contentType }));
+  if (c.attachment_group_id) {
+    const r = await pool.query("SELECT filename, path, content_type FROM attachment_items WHERE group_id=$1", [c.attachment_group_id]);
+    if (r.rows.length > 0) out.attachmentItems = r.rows;
+  }
+  return out;
+}
+
+// Builds one complete email (subject, body, From, unsubscribe link, tracking, SES tag).
+// Shared by the campaign loop and by "send a single email".
+function composeEmail(c, pools, email, sender, trackingId, campaignId) {
+  let subjectRaw, bodyRaw, bodyIsHtml, linkNo = null;
+  if (pools.linked) {
+    linkNo = pools.linked.next();
+    subjectRaw = pickRandom(pools.linked.subj.get(linkNo)).subject;
+    const b = pickRandom(pools.linked.body.get(linkNo));
+    bodyRaw = b.body; bodyIsHtml = b.is_html;
+  } else {
+    subjectRaw = pools.subjectItems ? pickRandom(pools.subjectItems).subject : (c.subject || "");
+    if (pools.bodyItems) { const b = pickRandom(pools.bodyItems); bodyRaw = b.body; bodyIsHtml = b.is_html; }
+    else                 { bodyRaw = c.body || "";                 bodyIsHtml = c.is_html; }
+  }
+  const emailSubject = renderTokens(subjectRaw, email);
+  const msg = assembleMessage([{ text: renderTokens(bodyRaw, email), isHtml: bodyIsHtml }]);
+
+  // Visible From address: the explicit From email if set (needed for Amazon SES), otherwise the SMTP login.
+  const fromAddr = (sender.from_email || sender.username || "").trim();
+  const fromFull = sender.from_name ? `"${sender.from_name}" <${fromAddr}>` : fromAddr;
+
+  // Our own Message-ID: a bounce notice quotes the original message, so this
+  // id lets the bounce scanner match the notice to exactly this recipient.
+  const senderDomain = fromAddr.includes("@") ? fromAddr.split("@").pop() : "localhost";
+  const messageId = `<${trackingId}@${senderDomain}>`;
+  const pixel = `<img src="${c.base_url}/api/track/open/${trackingId}" width="1" height="1" alt="" style="display:none;max-height:0;overflow:hidden" />`;
+
+  // Unsubscribe link + RFC 8058 one-click headers (Gmail/Yahoo expect these for bulk mail).
+  const unsubLink = c.unsubscribe_enabled !== false ? unsub.unsubscribeUrl(c.base_url, c.user_id, campaignId || 0, email) : null;
+  const foot = unsubLink ? unsub.footer(unsubLink) : { html: "", text: "" };
+
+  const mailOptions = { from: fromFull, to: email, subject: emailSubject, messageId, text: msg.text + foot.text, html: msg.html + foot.html + pixel, headers: {} };
+  if (unsubLink) {
+    mailOptions.headers["List-Unsubscribe"] = `<${unsubLink}>`;
+    mailOptions.headers["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click";
+  }
+  // Amazon SES: tag the message so delivery/bounce events can be matched back to this recipient.
+  if (/amazonaws\.com$/i.test(String(sender.host || "").trim())) mailOptions.headers["X-SES-MESSAGE-TAGS"] = `mb_tid=${trackingId}`;
+  // A random-attachment group (if set) overrides the fixed attachments — one random file per recipient.
+  if (pools.attachmentItems) {
+    const a = pickRandom(pools.attachmentItems);
+    mailOptions.attachments = [{ filename: a.filename, path: a.path, contentType: a.content_type }];
+  } else if (pools.mailAttachments.length > 0) {
+    mailOptions.attachments = pools.mailAttachments;
+  }
+  return { mailOptions, fromAddr, emailSubject, messageId, linkNo };
+}
 
 // Sleep that wakes early if the campaign is paused or stopped.
 async function interruptibleDelay(seconds, campaignId) {
@@ -89,35 +203,16 @@ async function runLoop(campaignId) {
   const c = cRes.rows[0];
   if (!c || c.status !== "running") return;
 
-  // Preload the sender pool (single SMTP or a sender group).
-  let senderAccounts = null;
-  if (c.sender_group_id) {
-    const r = await pool.query("SELECT * FROM sender_accounts WHERE group_id=$1 ORDER BY id ASC", [c.sender_group_id]);
-    if (r.rows.length === 0) return fail(campaignId, "Sender group has no accounts.");
-    senderAccounts = r.rows;
-  }
+  const pools = await loadPools(c);
+  if (pools.error) return fail(campaignId, pools.error);
+  const senderAccounts = pools.senderAccounts;
 
-  // Preload subject / body pools when groups are used.
-  let subjectItems = null, bodyItems = null;
-  if (c.subject_group_id) {
-    const r = await pool.query("SELECT * FROM subject_items WHERE group_id=$1", [c.subject_group_id]);
-    if (r.rows.length === 0) return fail(campaignId, "Subject group has no subjects.");
-    subjectItems = r.rows;
-  }
-  if (c.body_group_id) {
-    const r = await pool.query("SELECT * FROM body_items WHERE group_id=$1", [c.body_group_id]);
-    if (r.rows.length === 0) return fail(campaignId, "Body group has no bodies.");
-    bodyItems = r.rows;
-  }
-
-  const attachments = Array.isArray(c.attachments) ? c.attachments : [];
-  const mailAttachments = attachments.map(a => ({ filename: a.filename, path: a.path, contentType: a.contentType }));
-
-  // Preload the attachment pool when a random attachment group is used.
-  let attachmentItems = null;
-  if (c.attachment_group_id) {
-    const r = await pool.query("SELECT filename, path, content_type FROM attachment_items WHERE group_id=$1", [c.attachment_group_id]);
-    if (r.rows.length > 0) attachmentItems = r.rows;
+  // How many emails each sender account has already sent in this campaign (survives pause / edit / restart).
+  const senderCounts = new Map();
+  if (senderAccounts) {
+    const cr = await pool.query(
+      "SELECT lower(from_addr) AS a, COUNT(*)::int AS n FROM campaign_recipients WHERE campaign_id=$1 AND status IN ('sent','failed') AND from_addr IS NOT NULL GROUP BY 1", [campaignId]);
+    cr.rows.forEach(row => senderCounts.set(row.a, row.n));
   }
 
   const transporters = new Map(); // username -> transporter (reused across sends)
@@ -143,7 +238,11 @@ async function runLoop(campaignId) {
       [campaignId]
     );
     if (next.rows.length === 0) {
-      await pool.query("UPDATE campaigns SET status='completed', finished_at=NOW() WHERE id=$1 AND status='running'", [campaignId]);
+      const done = await pool.query("UPDATE campaigns SET status='completed', finished_at=NOW() WHERE id=$1 AND status='running' RETURNING id", [campaignId]);
+      if (done.rowCount > 0) {
+        // Tell the owner the campaign has ended (with the report attached). Never blocks or breaks the loop.
+        require("./campaignNotice").sendCompletion(campaignId).catch(e => console.error("completion notice failed:", e.message));
+      }
       break;
     }
     const r = next.rows[0];
@@ -159,66 +258,20 @@ async function runLoop(campaignId) {
       if (await skipIfUnsubscribed(c, r)) continue; // unsubscribed while we were waiting
     }
 
-    // Resolve sender, subject, body for this recipient.
-    // Sender Group cycles through its accounts in a fixed round-robin order
-    // (sender1 → sender2 → sender3 → sender1 → ...), not randomly — everything
-    // else (subject/body/attachment groups) stays random as before.
+    // Sender: random but fair (single SMTP campaigns just use their one account).
     const sender = senderAccounts
-      ? senderAccounts[processed % senderAccounts.length]
+      ? pickSender(senderAccounts, senderCounts)
       : { host: c.smtp_host, port: c.smtp_port, username: c.smtp_user, password: c.smtp_pass, from_name: c.from_name, from_email: c.from_email };
 
-    const emailSubject = renderTokens(subjectItems ? pickRandom(subjectItems).subject : (c.subject || ""), r.email);
-    let emailBody, emailIsHtml;
-    if (bodyItems) { const b = pickRandom(bodyItems); emailBody = b.body; emailIsHtml = b.is_html; }
-    else           { emailBody = c.body || "";        emailIsHtml = c.is_html; }
-
-    // Body with {{email}} / {{domain}} filled in.
-    const msg = assembleMessage([{ text: renderTokens(emailBody, r.email), isHtml: emailIsHtml }]);
-
-    // Visible From address: the explicit From email if set (needed for Amazon SES), otherwise the SMTP login.
-    const fromAddr = (sender.from_email || sender.username || "").trim();
-    const fromFull = sender.from_name ? `"${sender.from_name}" <${fromAddr}>` : fromAddr;
-
     const trackingId = crypto.randomUUID();
-    // Our own Message-ID: a bounce notice quotes the original message, so this
-    // id lets the bounce scanner match the notice to exactly this recipient.
-    const senderDomain = fromAddr.includes("@") ? fromAddr.split("@").pop() : "localhost";
-    const messageId = `<${trackingId}@${senderDomain}>`;
-    const pixel = `<img src="${c.base_url}/api/track/open/${trackingId}" width="1" height="1" alt="" style="display:none;max-height:0;overflow:hidden" />`;
-
-    // Unsubscribe link + RFC 8058 one-click headers (Gmail/Yahoo expect these for bulk mail).
-    const wantUnsub = c.unsubscribe_enabled !== false;
-    const unsubLink = wantUnsub ? unsub.unsubscribeUrl(c.base_url, c.user_id, campaignId, r.email) : null;
-    const foot = unsubLink ? unsub.footer(unsubLink) : { html: "", text: "" };
-
-    const mailOptions = {
-      from: fromFull, to: r.email, subject: emailSubject, messageId,
-      text: msg.text + foot.text,
-      html: msg.html + foot.html + pixel,
-    };
-    mailOptions.headers = {};
-    if (unsubLink) {
-      mailOptions.headers["List-Unsubscribe"] = `<${unsubLink}>`;
-      mailOptions.headers["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click";
-    }
-    // Amazon SES: tag the message so delivery/bounce events can be matched back to this recipient.
-    if (/amazonaws\.com$/i.test(String(sender.host || "").trim())) {
-      mailOptions.headers["X-SES-MESSAGE-TAGS"] = `mb_tid=${trackingId}`;
-    }
-    // A random-attachment group (if set) overrides the fixed attachments — one
-    // random file per recipient, mirroring random subject/body.
-    if (attachmentItems) {
-      const a = pickRandom(attachmentItems);
-      mailOptions.attachments = [{ filename: a.filename, path: a.path, contentType: a.content_type }];
-    } else if (mailAttachments.length > 0) {
-      mailOptions.attachments = mailAttachments;
-    }
+    const { mailOptions, fromAddr, emailSubject, messageId, linkNo } = composeEmail(c, pools, r.email, sender, trackingId, campaignId);
 
     // Record the ids BEFORE sending so a (very fast) bounce notice can always be matched.
     await pool.query(
-      "UPDATE campaign_recipients SET tracking_id=$1, message_id=$2, from_addr=$3, subject=$4 WHERE id=$5",
-      [trackingId, messageId, fromAddr, emailSubject, r.id]
+      "UPDATE campaign_recipients SET tracking_id=$1, message_id=$2, from_addr=$3, subject=$4, link_no=$5 WHERE id=$6",
+      [trackingId, messageId, fromAddr, emailSubject, linkNo, r.id]
     );
+    senderCounts.set(senderKey(sender), (senderCounts.get(senderKey(sender)) || 0) + 1);
 
     try {
       const info = await getTransporter(sender).sendMail(mailOptions);
@@ -286,4 +339,4 @@ async function resumeAll() {
   }
 }
 
-module.exports = { startCampaign, signalPause, signalStop, resumeAll };
+module.exports = { startCampaign, signalPause, signalStop, resumeAll, loadPools, composeEmail, pickSender, createTransporter, senderKey };
